@@ -268,6 +268,9 @@ async fn source_serve(brain: &JoinBrain, requester_pk: &str, tuple: &CurrentMemb
                 attesting_signers: tuple.attesting_signers_hex.clone(),
                 attesting_signer_count: tuple.attesting_signer_count,
                 attesting_quorum: tuple.attesting_quorum,
+                desc_op: tuple.desc_op,
+                desc_member: tuple.desc_member_hex.clone(),
+                descriptor_sigs: tuple.descriptor_sigs_hex.clone(),
                 ceremony_nonce: env.ceremony_nonce,
                 iv: env.iv,
                 ct: env.ct,
@@ -306,6 +309,7 @@ async fn newcomer_handle_deliver(
     attesting_signers_packed: &str,
     attesting_quorum: u32,
     envelope: BootstrapEnvelope,
+    desc: (u8, &str, &str),
 ) -> bool {
     // D-6: right cluster? (also enclave-enforced via the AAD; a cheap pre-check.)
     if shard_id != brain.shard_id || !group_id_hex.eq_ignore_ascii_case(&brain.group_id_hex) {
@@ -347,6 +351,9 @@ async fn newcomer_handle_deliver(
         attesting_signers: &attesting,
         attesting_quorum,
         envelope: &envelope,
+        desc_op: desc.0,
+        desc_member_hex: desc.1,
+        descriptor_sigs_hex: desc.2,
     };
     match bootstrap_bundle_import(&brain.client, &brain.enclave_admin_base, &import).await {
         Ok(sealed_epoch) => {
@@ -465,6 +472,9 @@ pub async fn run_join_brain(brain: JoinBrain, mut inbound_rx: mpsc::Receiver<Boo
                         attesting_signers,
                         attesting_signer_count: _,
                         attesting_quorum,
+                        desc_op,
+                        desc_member,
+                        descriptor_sigs,
                         ceremony_nonce,
                         iv,
                         ct,
@@ -490,6 +500,7 @@ pub async fn run_join_brain(brain: JoinBrain, mut inbound_rx: mpsc::Receiver<Boo
                                 &attesting_signers,
                                 attesting_quorum,
                                 env,
+                                (desc_op, &desc_member, &descriptor_sigs),
                             ).await {
                                 bootstrapped = true;
                             }

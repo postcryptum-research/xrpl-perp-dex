@@ -234,6 +234,9 @@ impl ClusterSealApplier for LibP2PMembershipApplier {
             // retains the complete tuple. Empty on the test/confirm paths.
             attesting_signers: self.attesting_signers.clone(),
             attesting_quorum: self.attesting_quorum,
+            desc_op: statement.op,
+            desc_member_hex: hex::encode(statement.new_member_mrenclave),
+            descriptor_sigs_hex: hex::encode(&statement.descriptor_sigs),
         };
         let acks = self.broadcast_and_collect(payload).await?;
         let ok_count = acks.iter().filter(|a| a.ok).count();
