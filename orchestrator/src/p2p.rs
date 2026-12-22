@@ -6752,10 +6752,16 @@ mod tests {
         run_policy(&tx).expect("the maximum itself is allowed");
         tx["Fee"] = serde_json::json!("20001");
         let err = run_policy(&tx).unwrap_err();
-        assert!(err.contains("above the SignerListSet maximum"), "got: {err}");
+        assert!(
+            err.contains("above the SignerListSet maximum"),
+            "got: {err}"
+        );
         tx["Fee"] = serde_json::json!("100000000000");
         let err = run_policy(&tx).unwrap_err();
-        assert!(err.contains("above the SignerListSet maximum"), "got: {err}");
+        assert!(
+            err.contains("above the SignerListSet maximum"),
+            "got: {err}"
+        );
     }
 
     #[test]

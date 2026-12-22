@@ -326,7 +326,13 @@ async fn drive_bootstrap_rotate(
     // 2. Build unsigned tx (identical to current SignerList).
     let sequence = fetch_account_sequence(&state.xrpl_url, &state.escrow_address).await?;
     let last_ledger = governance_last_ledger(&state.xrpl_url).await?;
-    let tx_json = build_unsigned_tx(&state.escrow_address, sequence, last_ledger, quorum, &entries);
+    let tx_json = build_unsigned_tx(
+        &state.escrow_address,
+        sequence,
+        last_ledger,
+        quorum,
+        &entries,
+    );
 
     if req.dry_run {
         return Ok(SignerlistBootstrapRotateResponse {
