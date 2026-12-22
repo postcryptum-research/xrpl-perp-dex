@@ -68,6 +68,7 @@ pub struct AdminState {
 pub(crate) fn build_unsigned_tx(
     escrow: &str,
     sequence: u32,
+    last_ledger_sequence: u32,
     new_quorum: u32,
     new_entries: &[String],
 ) -> serde_json::Value {
@@ -84,6 +85,7 @@ pub(crate) fn build_unsigned_tx(
         "Account": escrow,
         "Fee": FEE_DROPS.to_string(),
         "Sequence": sequence,
+        "LastLedgerSequence": last_ledger_sequence,
         "SigningPubKey": "",
         "SignerQuorum": new_quorum,
         "SignerEntries": signer_entries,
@@ -149,6 +151,20 @@ pub(crate) async fn fetch_current_signerlist(
         .await
         .context("XRPL account_objects response not JSON")?;
     parse_signer_list_response(&resp)
+}
+
+/// Ledgers a governance SignerListSet stays valid for: the relay collects the signatures and the
+/// submit polls for several ledgers, so a wider window than a withdrawal's.
+pub(crate) const GOVERNANCE_LAST_LEDGER_WINDOW: u64 = 200;
+
+/// LastLedgerSequence for a governance SignerListSet: the enclave refuses to sign one without
+/// it, so a signed and unsubmitted blob cannot be kept for later.
+pub(crate) async fn governance_last_ledger(xrpl_url: &str) -> Result<u32> {
+    let v = crate::unl_policy::own_validated_ledger(xrpl_url)
+        .await
+        .context("validated ledger for the SignerListSet LastLedgerSequence")?;
+    u32::try_from(v.saturating_add(GOVERNANCE_LAST_LEDGER_WINDOW))
+        .context("LastLedgerSequence does not fit u32")
 }
 
 pub(crate) async fn fetch_account_sequence(xrpl_url: &str, account: &str) -> Result<u32> {
@@ -309,7 +325,14 @@ async fn drive_bootstrap_rotate(
 
     // 2. Build unsigned tx (identical to current SignerList).
     let sequence = fetch_account_sequence(&state.xrpl_url, &state.escrow_address).await?;
-    let tx_json = build_unsigned_tx(&state.escrow_address, sequence, quorum, &entries);
+    let last_ledger = governance_last_ledger(&state.xrpl_url).await?;
+    let tx_json = build_unsigned_tx(
+        &state.escrow_address,
+        sequence,
+        last_ledger,
+        quorum,
+        &entries,
+    );
 
     if req.dry_run {
         return Ok(SignerlistBootstrapRotateResponse {
@@ -576,11 +599,12 @@ mod tests {
         // locks the constructor's output against that shape so a future
         // refactor can't drift the two apart silently.
         let entries = vec![ADDR_A.to_string(), ADDR_B.to_string(), ADDR_C.to_string()];
-        let tx = build_unsigned_tx(ADDR_D, 42, 2, &entries);
+        let tx = build_unsigned_tx(ADDR_D, 42, 500, 2, &entries);
         assert_eq!(tx["TransactionType"], "SignerListSet");
         assert_eq!(tx["Account"], ADDR_D);
         assert_eq!(tx["Fee"], "12000");
         assert_eq!(tx["Sequence"], 42);
+        assert_eq!(tx["LastLedgerSequence"], 500);
         assert_eq!(tx["SigningPubKey"], "");
         assert_eq!(tx["SignerQuorum"], 2);
         let entries_arr = tx["SignerEntries"].as_array().expect("array");

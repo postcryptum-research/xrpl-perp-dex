@@ -88,6 +88,7 @@ pub fn account_id_to_r_address(account_id: &[u8; 20]) -> String {
 pub fn render_signerlist_set(
     escrow: &[u8; 20],
     sequence: u32,
+    last_ledger_sequence: u32,
     fee_drops: u64,
     signers: &[SignerEntry],
     quorum: u32,
@@ -112,6 +113,7 @@ pub fn render_signerlist_set(
         "Account": account_id_to_r_address(escrow),
         "Fee": fee_drops.to_string(),
         "Sequence": sequence,
+        "LastLedgerSequence": last_ledger_sequence,
         "SigningPubKey": "",
         "SignerQuorum": quorum,
         "SignerEntries": signer_entries,
@@ -200,6 +202,8 @@ impl ProjectionOutcome {
 pub struct ProjectionRequest {
     pub escrow: [u8; 20],
     pub sequence: u32,
+    /// The enclave signs a SignerListSet only with a LastLedgerSequence.
+    pub last_ledger_sequence: u32,
     pub fee_drops: u64,
     pub signers: Vec<SignerEntry>,
     pub quorum: u32,
@@ -226,6 +230,7 @@ pub async fn run_projection(
     let unsigned = render_signerlist_set(
         &req.escrow,
         req.sequence,
+        req.last_ledger_sequence,
         req.fee_drops,
         &req.signers,
         req.quorum,
@@ -292,12 +297,13 @@ mod tests {
     fn signerlist_set_shape_matches_policy_gate() {
         // 2 signers supplied OUT of AccountID order → must come out sorted.
         let signers = [entry(0x02, 1), entry(0x01, 1)];
-        let tx = render_signerlist_set(&[0xAA; 20], 42, 12000, &signers, 2);
+        let tx = render_signerlist_set(&[0xAA; 20], 42, 500, 12000, &signers, 2);
 
         assert_eq!(tx["TransactionType"], "SignerListSet");
         assert_eq!(tx["Account"], account_id_to_r_address(&[0xAA; 20]));
         assert_eq!(tx["Fee"], "12000"); // string, per XRPL
         assert_eq!(tx["Sequence"], 42);
+        assert_eq!(tx["LastLedgerSequence"], 500);
         assert_eq!(tx["SigningPubKey"], "");
         assert_eq!(tx["SignerQuorum"], 2);
 
@@ -324,6 +330,7 @@ mod tests {
                         | "Account"
                         | "Fee"
                         | "Sequence"
+                        | "LastLedgerSequence"
                         | "SigningPubKey"
                         | "SignerQuorum"
                         | "SignerEntries"
@@ -336,7 +343,7 @@ mod tests {
     #[test]
     fn projects_authority_weights_verbatim() {
         let signers = [entry(0x01, 1), entry(0x02, 3)];
-        let tx = render_signerlist_set(&[0xAA; 20], 1, 12000, &signers, 3);
+        let tx = render_signerlist_set(&[0xAA; 20], 1, 500, 12000, &signers, 3);
         let entries = tx["SignerEntries"].as_array().unwrap();
         assert_eq!(entries[1]["SignerEntry"]["SignerWeight"], 3);
         assert_eq!(tx["SignerQuorum"], 3);
@@ -448,6 +455,7 @@ mod tests {
         ProjectionRequest {
             escrow: [0xAA; 20],
             sequence: 1,
+            last_ledger_sequence: 500,
             fee_drops: 12000,
             signers: signers.to_vec(),
             quorum,

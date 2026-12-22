@@ -307,9 +307,12 @@ async fn drive_change(
     let sequence = fetch_account_sequence(&state.xrpl_url, &state.escrow_r_address)
         .await
         .context("fetch escrow sequence for the projection")?;
+    let last_ledger_sequence =
+        crate::signerlist_update::governance_last_ledger(&state.xrpl_url).await?;
     let proj_req = ProjectionRequest {
         escrow: state.escrow,
         sequence,
+        last_ledger_sequence,
         fee_drops: FEE_DROPS,
         signers: new_signers,
         quorum: req.quorum,
