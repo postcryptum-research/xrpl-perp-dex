@@ -3816,6 +3816,9 @@ impl P2PNode {
                 new_signers,
                 new_quorum,
                 quorum_bundle_hex,
+                desc_op,
+                desc_member_hex,
+                descriptor_sigs_hex,
                 // attesting_* is a retention convenience persisted at the call
                 // site (persist_retention_if_membership); the seal ecall re-uses
                 // this node's own sealed set as attesting, so it's unused here.
@@ -3875,11 +3878,12 @@ impl P2PNode {
                     prev,
                     signers,
                     *new_quorum,
-                    // APPLY/seal arm: verifies the collected bundle, not a descriptor — the
-                    // descriptor gates CONSENT, upstream. No-descriptor shape here.
-                    crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
-                    [0u8; 32],
-                    Vec::new(),
+                    // the transition's governance descriptor: the enclave checks it on the seal
+                    // too (a quorum of members alone cannot rotate custody); a malformed member is
+                    // all-zero, which the enclave refuses for ADD
+                    *desc_op,
+                    decode_32(desc_member_hex).unwrap_or([0u8; 32]),
+                    hex::decode(descriptor_sigs_hex).unwrap_or_default(),
                 ) {
                     Ok(s) => s,
                     Err(e) => {

@@ -47,7 +47,8 @@ pub const TTL: Duration = Duration::from_secs(3600);
 /// the gossip reaching the leader a batch late.
 pub const SEQ_TTL: u64 = 2 * MAX_HELD as u64;
 
-/// E8: escrow 20 | u32 quorum | u32 count | u64 epoch | prev 32 | count × 24 | u32 bundle_len | bundle.
+/// E8: escrow 20 | u32 quorum | u32 count | u64 epoch | prev 32 | count × 24 | u32 bundle_len | bundle |
+/// u8 desc_op | desc_member 32 | u32 desc_sigs_len | the governance descriptor signature(s).
 const MEMB_FIXED: usize = 20 + 4 + 4 + 8 + 32;
 /// E9: op 1 | mrenclave 32 | escrow 20 | u64 epoch | prev 32, then three length-prefixed parts.
 const ALLOW_FIXED: usize = 1 + 32 + 20 + 8 + 32;
@@ -81,8 +82,19 @@ pub fn check_blob(kind: u8, b: &[u8]) -> Result<()> {
             );
             let bl = be32(b, set_end);
             ensure!(
-                bl >= 8 && b.len() - set_end - 4 == bl,
+                bl >= 8 && b.len() - set_end - 4 >= bl,
                 "E8 bundle length does not match the blob"
+            );
+            // the governance descriptor of the transition: op | member 32 | u32 len | signatures
+            let d = set_end + 4 + bl;
+            ensure!(
+                b.len() - d >= 1 + 32 + 4,
+                "E8 blob has no governance descriptor"
+            );
+            let sl = be32(b, d + 33);
+            ensure!(
+                b.len() - d - 37 == sl,
+                "E8 descriptor signature length does not match the blob"
             );
         }
         TYPE_ALLOWLIST => {
@@ -504,6 +516,10 @@ mod tests {
         }
         b.extend_from_slice(&(bundle.len() as u32).to_be_bytes());
         b.extend_from_slice(bundle);
+        b.push(1); // the governance descriptor: op ADD, member, one signature
+        b.extend_from_slice(&[0x77; 32]);
+        b.extend_from_slice(&64u32.to_be_bytes());
+        b.extend_from_slice(&[0x88; 64]);
         b
     }
 
@@ -544,7 +560,24 @@ mod tests {
         t.truncate(t.len() - 2);
         assert!(
             check_blob(TYPE_MEMBERSHIP_EPOCH, &t).is_err(),
-            "short bundle"
+            "short descriptor"
+        );
+        // the governance descriptor is framed exactly
+        let g = e8(3, b"QUORUMOK");
+        let d = g.len() - (1 + 32 + 4 + 64);
+        assert!(
+            check_blob(TYPE_MEMBERSHIP_EPOCH, &g[..d]).is_err(),
+            "no governance descriptor"
+        );
+        assert!(
+            check_blob(TYPE_MEMBERSHIP_EPOCH, &g[..d + 36]).is_err(),
+            "a descriptor cut in its length"
+        );
+        let mut x = g.clone();
+        x[d + 36] = 65;
+        assert!(
+            check_blob(TYPE_MEMBERSHIP_EPOCH, &x).is_err(),
+            "a descriptor length beyond the blob"
         );
 
         assert!(check_blob(TYPE_ALLOWLIST, &e9(1, [b"QUORUMOK", b"REPRO", b"D"])).is_ok());

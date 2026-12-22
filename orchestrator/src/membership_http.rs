@@ -57,6 +57,10 @@ fn build_seal_request(statement: &MembershipEpochStatement, bundle: &[u8]) -> se
         "signers": signers,
         "quorum_threshold": statement.new_quorum,
         "proposed_epoch": statement.proposed_epoch,
+        // the transition's governance descriptor: the enclave seals only with it
+        "op": statement.op,
+        "new_member_mrenclave": hex::encode(statement.new_member_mrenclave),
+        "descriptor_sigs": hex::encode(&statement.descriptor_sigs),
     })
 }
 
