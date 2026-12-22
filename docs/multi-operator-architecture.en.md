@@ -416,7 +416,7 @@ The role keys and the threshold are **baked into the enclave measurement** (`Eth
 
 Changing the role keys is therefore a measurement change: one PR updates both files (`scripts/gov-roles.sh bake-snippet` prints both tables), and the new measurement ships through a Path-A bump. The allowlist entry for the new measurement is signed under the authority of the **running** measurement; from the bump on, the new measurement's authority applies.
 
-Current content is transitional: role 1 is the existing governance key; roles 2 and 3 are pending until their keys are generated; the threshold is 1 until then. The 2-of-3 code paths are in place and tested with throwaway keys.
+Current content in source: three roles, threshold 2. Role 1 is the existing governance key; roles 2 and 3 were generated on 2026-12-22 by their holders, each on their own machine. A measurement trusts this authority only from the Path-A bump that ships it; measurements built before that trust role 1 alone at threshold 1. The orchestrator test `baked_authority_equals_the_enclave_bake_input` requires both tables to match (`docs/vectors/enclave-gov-authority-baked.h` is the enclave file verbatim).
 
 ### 13.5 Practice flow
 
