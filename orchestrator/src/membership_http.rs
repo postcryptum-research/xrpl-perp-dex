@@ -801,6 +801,13 @@ mod tests {
         assert_eq!(signers[0]["account_id"], "01".repeat(20));
         assert_eq!(signers[0]["weight"], 1);
         assert_eq!(signers[1]["weight"], 2);
+        // the transition's governance descriptor travels with the seal
+        assert_eq!(body["op"], st.op);
+        assert_eq!(
+            body["new_member_mrenclave"],
+            hex::encode(st.new_member_mrenclave)
+        );
+        assert_eq!(body["descriptor_sigs"], hex::encode(&st.descriptor_sigs));
     }
 
     #[test]
