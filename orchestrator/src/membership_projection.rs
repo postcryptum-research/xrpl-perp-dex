@@ -330,6 +330,7 @@ mod tests {
                         | "Account"
                         | "Fee"
                         | "Sequence"
+                        | "LastLedgerSequence"
                         | "SigningPubKey"
                         | "SignerQuorum"
                         | "SignerEntries"
