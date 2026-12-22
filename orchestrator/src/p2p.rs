@@ -2999,6 +2999,19 @@ impl P2PNode {
                 "Fee {fee} below multisig minimum {MULTISIG_FEE_MIN_DROPS}"
             ));
         }
+        // A governance tx pays a fixed fee; the enclave refuses
+        // above the same bound, this only refuses earlier.
+        const SIGNERLIST_FEE_MAX_DROPS: u64 = 20000;
+        if fee > SIGNERLIST_FEE_MAX_DROPS {
+            return Err(format!(
+                "Fee {fee} above the SignerListSet maximum {SIGNERLIST_FEE_MAX_DROPS}"
+            ));
+        }
+        // ...and a SignerListSet is signed only with a ledger bound, so it cannot be kept for later
+        match tx_obj.get("LastLedgerSequence").and_then(|v| v.as_u64()) {
+            Some(l) if l > 0 => {}
+            _ => return Err("missing or zero LastLedgerSequence".to_string()),
+        }
 
         // (5) SignerEntries shape
         let entries = tx_obj
@@ -6434,6 +6447,7 @@ mod tests {
             "Account": TEST_ESCROW,
             "Fee": "12000",
             "Sequence": 1,
+            "LastLedgerSequence": 500,
             "SigningPubKey": "",
             "SignerQuorum": 3,
             "SignerEntries": [
@@ -6709,13 +6723,39 @@ mod tests {
     }
 
     #[test]
-    fn signerlist_accepts_optional_lastledgersequence() {
+    fn signerlist_accepts_a_lastledgersequence() {
         let mut tx = good_signerlist_tx();
         tx.as_object_mut().unwrap().insert(
             "LastLedgerSequence".into(),
             serde_json::json!(99_999_999u64),
         );
         run_policy(&tx).expect("LastLedgerSequence is allowed");
+    }
+
+    #[test]
+    fn signerlist_rejects_a_missing_or_zero_lastledgersequence() {
+        let mut tx = good_signerlist_tx();
+        tx.as_object_mut().unwrap().remove("LastLedgerSequence");
+        let err = run_policy(&tx).unwrap_err();
+        assert!(err.contains("LastLedgerSequence"), "got: {err}");
+        tx.as_object_mut()
+            .unwrap()
+            .insert("LastLedgerSequence".into(), serde_json::json!(0u64));
+        let err = run_policy(&tx).unwrap_err();
+        assert!(err.contains("LastLedgerSequence"), "got: {err}");
+    }
+
+    #[test]
+    fn signerlist_rejects_fee_above_maximum() {
+        let mut tx = good_signerlist_tx();
+        tx["Fee"] = serde_json::json!("20000");
+        run_policy(&tx).expect("the maximum itself is allowed");
+        tx["Fee"] = serde_json::json!("20001");
+        let err = run_policy(&tx).unwrap_err();
+        assert!(err.contains("above the SignerListSet maximum"), "got: {err}");
+        tx["Fee"] = serde_json::json!("100000000000");
+        let err = run_policy(&tx).unwrap_err();
+        assert!(err.contains("above the SignerListSet maximum"), "got: {err}");
     }
 
     #[test]
