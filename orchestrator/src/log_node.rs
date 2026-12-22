@@ -188,6 +188,11 @@ impl Enclave for EnclaveAdapter {
             .cosign(batch, auth, share, &self.account_id, &self.session_key)
             .await
     }
+    async fn note_certified(&self, bundle: &[u8]) -> Result<(), LogError> {
+        self.client
+            .note_certified(bundle, &self.account_id, &self.session_key)
+            .await
+    }
 }
 
 #[async_trait]
@@ -2142,6 +2147,8 @@ pub async fn run_follower(
                 if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
                     p.health.record(&mut f, None, None, views.hold());
                 }
+                // the enclave signs a withdrawal only from a certified head, learned from a certificate
+                f.note_head_cert(p.enclave, Instant::now()).await;
                 // an own head batch uncertified past twice the live window: retire it with the
                 // members' NACKs (it halts as fenced; the state transfer below repairs that)
                 if f.halted().is_none() {

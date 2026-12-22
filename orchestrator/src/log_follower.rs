@@ -76,6 +76,11 @@ pub trait Enclave: Send + Sync {
     ) -> Result<Vec<u8>, LogError> {
         Err(LogError::Enclave(LogOutcome::NotRun))
     }
+    /// Tell the enclave that its head is certified (`bundle`: the stored certificate's share entries).
+    /// The enclave checks it over its own head and view. A fake that does not model it does not run it.
+    async fn note_certified(&self, _bundle: &[u8]) -> Result<(), LogError> {
+        Err(LogError::Enclave(LogOutcome::NotRun))
+    }
 }
 
 /// The one member signature entry (`pk33 | u8 len | DER`) a stored record's signature bundle carries:
@@ -549,6 +554,8 @@ pub struct Follower {
     final_seq: Option<u64>,
     /// 10d-1d F4: the lowest stored seq without a certificate, and since when it has been that.
     cert_gap: Option<(u64, Instant)>,
+    /// The last seq whose certificate this node handed its enclave, and when (`note_head_cert`).
+    noted: Option<(u64, Instant)>,
     /// 10d-1d O-b: this node's own batch that the cluster replaced (seq, term). Sticky.
     orphaned: Option<(u64, u64)>,
     /// The view compare put this node in the minority at a seq whose batch is its own last stored one
@@ -614,6 +621,7 @@ impl Follower {
             stale_since: None,
             final_seq: None,
             cert_gap: None,
+            noted: None,
             orphaned: None,
             odd_uncertified: None,
             own_shares: BTreeMap::new(),
@@ -1225,6 +1233,43 @@ impl Follower {
 
     pub fn halted(&self) -> Option<i64> {
         self.halted
+    }
+
+    /// How often the head's certificate is handed to the enclave again even when the head did not move:
+    /// the enclave keeps it in memory only, so a restarted enclave learns it again within this period.
+    pub const NOTE_CERT_EVERY: Duration = Duration::from_secs(20);
+
+    /// The enclave signs a withdrawal only when its head is certified, and learns that only from a
+    /// certificate it verifies itself. When this node's last stored record has a certificate, hand it to
+    /// the enclave: at once for a new head, and again every `NOTE_CERT_EVERY`. `true` when it was accepted.
+    pub async fn note_head_cert(&mut self, enclave: &dyn Enclave, now: Instant) -> bool {
+        if self.halted.is_some() {
+            return false;
+        }
+        let Some(last) = self.store.last_seq() else {
+            return false;
+        };
+        if let Some((s, at)) = self.noted {
+            if s == last && now.saturating_duration_since(at) < Self::NOTE_CERT_EVERY {
+                return false;
+            }
+        }
+        let Ok(Some(cert)) = self.store.get_cert(last) else {
+            return false;
+        };
+        match enclave.note_certified(&cert.bundle).await {
+            Ok(()) => {
+                self.noted = Some((last, now));
+                true
+            }
+            Err(e) => {
+                tracing::debug!(
+                    seq = last,
+                    "log: the enclave did not take the head certificate: {e:?}"
+                );
+                false
+            }
+        }
     }
 
     /// 10d-1d R3: the highest seq the cluster is known to have: a member's announcement (within the
@@ -2631,6 +2676,8 @@ mod tests {
         terms: Mutex<Vec<u64>>,
         /// The view of every check_applied call (10d (a): the share's or the certificate's).
         views: Mutex<Vec<[u8; 32]>>,
+        /// Every bundle handed to note_certified.
+        notes: Mutex<Vec<Vec<u8>>>,
     }
 
     impl FakeEnclave {
@@ -2652,6 +2699,7 @@ mod tests {
                 checks: Mutex::new(0),
                 terms: Mutex::new(vec![]),
                 views: Mutex::new(vec![]),
+                notes: Mutex::new(vec![]),
             }
         }
         fn ok() -> Self {
@@ -2661,6 +2709,10 @@ mod tests {
 
     #[async_trait]
     impl Enclave for FakeEnclave {
+        async fn note_certified(&self, bundle: &[u8]) -> Result<(), LogError> {
+            self.notes.lock().unwrap().push(bundle.to_vec());
+            Ok(())
+        }
         async fn head(&self) -> Result<Head, LogError> {
             Ok(self.head.lock().unwrap().clone())
         }
@@ -3096,6 +3148,37 @@ mod tests {
         )
         .unwrap();
         std::fs::read(d.path().join(format!("{seq:020}.cert"))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_head_certificate_is_handed_to_the_enclave_and_again_after_a_period() {
+        let e = FakeEnclave::ok();
+        let t0 = Instant::now();
+        // the head (3) has no certificate: nothing to hand over, whatever the lower ones have
+        let mut s = store_setup(3, &[1, 2]);
+        assert!(
+            !s.f.note_head_cert(&e, t0).await,
+            "an uncertified head is never noted"
+        );
+        assert!(e.notes.lock().unwrap().is_empty());
+        // the head is certified: its certificate, not a lower one's
+        let mut s2 = store_setup(3, &[1, 2, 3]);
+        assert!(s2.f.note_head_cert(&e, t0).await);
+        assert_eq!(
+            *e.notes.lock().unwrap(),
+            vec![vec![0xc0, 3]],
+            "the head's own certificate"
+        );
+        // not again within the period; again after it (a restarted enclave forgot it)
+        assert!(!s2.f.note_head_cert(&e, t0 + Duration::from_secs(1)).await);
+        assert!(
+            s2.f.note_head_cert(&e, t0 + Follower::NOTE_CERT_EVERY)
+                .await
+        );
+        assert_eq!(e.notes.lock().unwrap().len(), 2);
+        // a halted node hands nothing
+        s.f.halted = Some(-1);
+        assert!(!s.f.note_head_cert(&e, t0).await);
     }
 
     #[test]
