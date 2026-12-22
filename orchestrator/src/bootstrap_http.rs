@@ -78,6 +78,11 @@ pub struct BootstrapImportInput<'a> {
     pub attesting_signers: &'a [MembershipSignerWire],
     pub attesting_quorum: u32,
     pub envelope: &'a BootstrapEnvelope,
+    /// The governance descriptor of `authority_epoch` (op, member hex, signatures hex): the enclave
+    /// seals a set it did not see being formed only with it.
+    pub desc_op: u8,
+    pub desc_member_hex: &'a str,
+    pub descriptor_sigs_hex: &'a str,
 }
 
 // ── pure contract (testable without IO) ──────────────────────────
@@ -163,6 +168,9 @@ fn build_import_request(input: &BootstrapImportInput) -> serde_json::Value {
         "iv": input.envelope.iv,
         "ct": input.envelope.ct,
         "tag": input.envelope.tag,
+        "op": input.desc_op,
+        "new_member_mrenclave": input.desc_member_hex,
+        "descriptor_sigs": input.descriptor_sigs_hex,
     })
 }
 
@@ -308,8 +316,14 @@ mod tests {
             attesting_signers: &attesting,
             attesting_quorum: 2,
             envelope: &env,
+            desc_op: 1,
+            desc_member_hex: &"66".repeat(32),
+            descriptor_sigs_hex: &"77".repeat(64),
         };
         let v = build_import_request(&input);
+        assert_eq!(v["op"], 1);
+        assert_eq!(v["new_member_mrenclave"], "66".repeat(32));
+        assert_eq!(v["descriptor_sigs"], "77".repeat(64));
         assert_eq!(v["sender_pk"], "55".repeat(33));
         assert_eq!(v["authority_signers"][0]["account_id"], "01".repeat(20));
         assert_eq!(v["attesting_signers"][0]["account_id"], "02".repeat(20));

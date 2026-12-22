@@ -575,6 +575,10 @@ pub enum MembershipApplyPayload {
         signers: Vec<MembershipSignerWire>,
         quorum: u32,
         quorum_bundle_hex: String,
+        /// The founding SET descriptor's governance signature(s): the enclave seals the founding set
+        /// only with it. Missing on the wire = empty = the enclave refuses.
+        #[serde(default)]
+        descriptor_sigs_hex: String,
     },
     /// β4 Thread B: apply `ecall_govern_trusted_mrenclaves` locally — admit or
     /// veto a measurement on the allowlist. Same reason as the others ride the
@@ -2003,6 +2007,7 @@ impl P2PNode {
                 signers,
                 quorum,
                 quorum_bundle_hex,
+                ..
             } => {
                 // Genesis is self-authorising: attesting == authority == signers.
                 let packed = pack_membership_signers(signers);
@@ -3869,6 +3874,7 @@ impl P2PNode {
                 signers,
                 quorum,
                 quorum_bundle_hex,
+                descriptor_sigs_hex,
             } => {
                 let escrow = match decode_20(escrow_hex) {
                     Some(a) => a,
@@ -3925,10 +3931,10 @@ impl P2PNode {
                     prev,
                     entries,
                     *quorum,
-                    // APPLY/bootstrap arm: no consent descriptor here.
+                    // the founding SET descriptor travels to the enclave, which verifies it
                     crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
                     [0u8; 32],
-                    Vec::new(),
+                    hex::decode(descriptor_sigs_hex).unwrap_or_default(),
                 ) {
                     Ok(s) => s,
                     Err(e) => {

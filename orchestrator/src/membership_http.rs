@@ -92,6 +92,11 @@ fn build_bootstrap_attested_request(
         "attesting_signers": signers,
         "attesting_quorum": statement.new_quorum,
         "quorum_bundle": hex::encode(bundle),
+        // The governance descriptor of this epoch: the enclave seals a set it did not see being
+        // formed only with it (always sent; an empty value makes the ENCLAVE refuse).
+        "op": statement.op,
+        "new_member_mrenclave": hex::encode(statement.new_member_mrenclave),
+        "descriptor_sigs": hex::encode(&statement.descriptor_sigs),
     })
 }
 
@@ -755,10 +760,17 @@ mod tests {
             1,
             crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
             [0u8; 32],
-            vec![],
+            vec![0x5a; 64],
         )
         .expect("ok");
         let body = build_bootstrap_attested_request(&st, &[0xBE, 0xEF]);
+        // the statement's governance descriptor travels with it
+        assert_eq!(
+            body["op"],
+            crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET
+        );
+        assert_eq!(body["new_member_mrenclave"], "00".repeat(32));
+        assert_eq!(body["descriptor_sigs"], "5a".repeat(64));
 
         assert_eq!(body["escrow_account_id"], "aa".repeat(20));
         assert_eq!(body["prev_epoch_hash"], "00".repeat(32));

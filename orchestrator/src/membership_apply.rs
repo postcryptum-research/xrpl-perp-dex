@@ -281,6 +281,7 @@ impl ClusterGenesisApplier for LibP2PMembershipApplier {
             signers,
             quorum: statement.new_quorum,
             quorum_bundle_hex: hex::encode(bundle),
+            descriptor_sigs_hex: hex::encode(&statement.descriptor_sigs),
         };
         let acks = self.broadcast_and_collect(payload).await?;
         let ok_count = acks.iter().filter(|a| a.ok).count();
