@@ -7629,6 +7629,9 @@ mod tests {
                     weight: 1,
                 }],
                 attesting_quorum: 1,
+                desc_op: 1,
+                desc_member_hex: "cc".repeat(32),
+                descriptor_sigs_hex: "dd".repeat(64),
             },
         };
         let wire = serde_json::to_string(&msg).expect("serialize");
@@ -7650,8 +7653,15 @@ mod tests {
                         quorum_bundle_hex,
                         attesting_signers,
                         attesting_quorum,
+                        desc_op,
+                        desc_member_hex,
+                        descriptor_sigs_hex,
                         ..
                     } => {
+                        // the governance descriptor of the transition round-trips too
+                        assert_eq!(desc_op, 1);
+                        assert_eq!(desc_member_hex, "cc".repeat(32));
+                        assert_eq!(descriptor_sigs_hex, "dd".repeat(64));
                         assert_eq!(proposed_epoch, 7);
                         assert_eq!(new_quorum, 1);
                         assert_eq!(quorum_bundle_hex, "deadbeef");
