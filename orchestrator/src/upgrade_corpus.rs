@@ -473,6 +473,38 @@ pub async fn corpus_admit_new_on_old(
 
 /// The generation context of the enclave at `base`, read the way an operator reads it before
 /// signing: its measurement from /version and its signer-list epoch digest.
+/// The migration authorization (OLD -> NEW on `escrow`), signed with the test key NEW bakes; OLD's
+/// measurement read from OLD itself. Empty without a key.
+async fn corpus_migrate_sigs(
+    old_base: &str,
+    mrenclave_new_hex: &str,
+    escrow: [u8; 20],
+    gov_key: Option<&std::path::Path>,
+) -> Result<Vec<u8>> {
+    let Some(path) = gov_key else {
+        return Ok(Vec::new());
+    };
+    let key_pem = std::fs::read_to_string(path)
+        .with_context(|| format!("read test gov key {}", path.display()))?;
+    let seed = crate::sign_descriptor::parse_openssh_ed25519_seed(&key_pem)?;
+    let derived = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
+    let old = corpus_gov_context(old_base).await?.governing_mrenclave;
+    let new: [u8; 32] = hex::decode(mrenclave_new_hex.trim_start_matches("0x"))
+        .context("mrenclave_new hex")?
+        .try_into()
+        .map_err(|_| anyhow!("mrenclave_new must be 32 bytes"))?;
+    let (_digest, sig) = crate::sign_descriptor::sign_patha_migrate_descriptor(
+        &key_pem,
+        &escrow,
+        &old,
+        &new,
+        &crate::gov_authority::GovAuthority::new(vec![derived], 1)?,
+    )?;
+    Ok(sig.to_vec())
+}
+
 async fn corpus_gov_context(base: &str) -> Result<crate::mrenclave_governance::GovContext> {
     let http = client()?;
     let hex32 = |v: &serde_json::Value, field: &str| -> Result<[u8; 32]> {
@@ -517,6 +549,10 @@ pub async fn corpus_ceremony(
     new_base: &str,
     mrenclave_new_hex: &str,
     signers: &[CorpusSigner],
+    escrow: [u8; 20],
+    // The TEST gov key NEW bakes: it signs the migration authorization NEW checks at import. None
+    // for a NEW whose import takes no authorization.
+    gov_key: Option<&std::path::Path>,
 ) -> Result<String> {
     check_loopback(old_base)?;
     check_loopback(new_base)?;
@@ -533,6 +569,8 @@ pub async fn corpus_ceremony(
         new_api_base: new_base.to_string(),
         dry_run: false,
         expected_log_cut: None,
+        migration_gov_sigs: corpus_migrate_sigs(old_base, mrenclave_new_hex, escrow, gov_key)
+            .await?,
     };
     match driver.run(&params).await {
         Ok(success) => Ok(success.ceremony_nonce_hex),

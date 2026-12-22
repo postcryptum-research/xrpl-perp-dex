@@ -198,6 +198,7 @@ struct ImportStateRequest<'a> {
     ciphertext_hex: &'a str,
     ephemeral_pk_hex: &'a str,
     tag_hex: &'a str,
+    gov_sigs_hex: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -457,8 +458,10 @@ impl EnclaveApi for HttpEnclaveApi {
         ciphertext: &[u8],
         ephemeral_pk: &[u8; 33],
         tag: &[u8; 16],
+        gov_sigs: &[u8],
     ) -> Result<Vec<u8>> {
         let url = format!("{new_base}/v1/path-a/import-state");
+        let gov_sigs_hex = hex_lower(gov_sigs);
         let ti_old_hex = hex_lower(target_info_of_old);
         let la_report_old_hex = hex_lower(la_report_of_old);
         let nonce_hex = hex_lower(ceremony_nonce);
@@ -472,6 +475,7 @@ impl EnclaveApi for HttpEnclaveApi {
             ciphertext_hex: &ct_hex,
             ephemeral_pk_hex: &pk_hex,
             tag_hex: &tag_hex,
+            gov_sigs_hex: &gov_sigs_hex,
         };
         let resp: ImportStateResponse = self
             .client

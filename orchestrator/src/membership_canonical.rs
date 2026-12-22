@@ -112,9 +112,42 @@ pub fn compute_membership_descriptor_digest(
     h.finalize().into()
 }
 
+/// The governance authorization of a state migration (an MRENCLAVE upgrade): the bytes the
+/// owner's role keys sign and the NEW enclave recomputes at import from the payload's escrow, the
+/// admitted source measurement and its own. Byte-for-byte mirror of the enclave's
+/// `compute_patha_migrate_digest`; pinned cross-language in the tests.
+pub const PATHA_MIGRATE_DOMAIN: &[u8] = b"PATHA_MIGRATE_v1";
+pub fn compute_patha_migrate_digest(
+    escrow: &[u8; 20],
+    mrenclave_old: &[u8; 32],
+    mrenclave_new: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(PATHA_MIGRATE_DOMAIN);
+    h.update(escrow);
+    h.update(mrenclave_old);
+    h.update(mrenclave_new);
+    h.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CROSS-LANGUAGE PIN: the same vector the enclave's test_membership_descriptor_verify asserts.
+    #[test]
+    fn patha_migrate_digest_matches_the_enclave_pin() {
+        let d = compute_patha_migrate_digest(&[0x0A; 20], &[0x0D; 32], &[0x0E; 32]);
+        assert_eq!(
+            hex::encode(d),
+            "61e45123d164f1a3450f78922ce8d7c3195f732e1399dd05930a266ec87f856b"
+        );
+        assert_ne!(
+            d,
+            compute_patha_migrate_digest(&[0x0A; 20], &[0x0E; 32], &[0x0D; 32]),
+            "OLD and NEW are not interchangeable"
+        );
+    }
 
     /// CROSS-LANGUAGE PIN (decision (b)). The descriptor digest the operator CLI signs must be
     /// byte-identical to the one the enclave recomputes, or every operator signature fail-closes

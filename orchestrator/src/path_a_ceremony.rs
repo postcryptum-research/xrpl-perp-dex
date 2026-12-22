@@ -56,6 +56,9 @@ pub struct CeremonyParams {
     /// export request (`expected_log_seq`, `expected_log_chain_hash_hex`), dry runs included. A
     /// log-mode OLD with no cut is refused; a cut given to an OLD that does not run the log too.
     pub expected_log_cut: Option<LogCut>,
+    /// The governance bundle authorizing this migration (`sign-patha-migrate-descriptor`, combined):
+    /// NEW refuses to import without it (-179). Sent as is; the enclave is the one that checks it.
+    pub migration_gov_sigs: Vec<u8>,
 }
 
 /// The replicated-log position an export is bound to.
@@ -268,6 +271,7 @@ pub trait EnclaveApi: Send + Sync {
         ciphertext: &[u8],
         ephemeral_pk: &[u8; 33],
         tag: &[u8; 16],
+        gov_sigs: &[u8],
     ) -> Result<Vec<u8>>;
 
     /// POST /v1/path-a/verify-confirmation on OLD. Returns Ok(()) on
@@ -424,6 +428,7 @@ impl<A: EnclaveApi> CeremonyDriver<A> {
                 &export.ciphertext,
                 &export.ephemeral_pk,
                 &export.tag,
+                &params.migration_gov_sigs,
             )
             .await?;
         let completion_la_report = vec_to_array_432(completion_la_report_vec)?;
@@ -580,6 +585,8 @@ mod tests {
         old_heads: Arc<Mutex<Vec<OldLogHead>>>,
         /// The cut each export carried.
         exported_cut: Arc<Mutex<Vec<Option<LogCut>>>>,
+        /// The governance bundle the import carried.
+        import_gov_sigs: Arc<Mutex<Vec<u8>>>,
     }
 
     fn record(calls: &Arc<Mutex<Vec<String>>>, step: &str) {
@@ -672,8 +679,10 @@ mod tests {
             _ciphertext: &[u8],
             _ephemeral_pk: &[u8; 33],
             _tag: &[u8; 16],
+            gov_sigs: &[u8],
         ) -> Result<Vec<u8>> {
             record(&self.calls, "import_state");
+            *self.import_gov_sigs.lock().unwrap() = gov_sigs.to_vec();
             maybe_fail(self.fail_on_step, "import_state")?;
             Ok(self.completion_report.to_vec())
         }
@@ -722,6 +731,7 @@ mod tests {
             fail_on_step: None,
             old_heads: Default::default(),
             exported_cut: Default::default(),
+            import_gov_sigs: Default::default(),
         }
     }
 
@@ -732,6 +742,22 @@ mod tests {
             new_api_base: "https://localhost:9089".into(),
             dry_run: false,
             expected_log_cut: None,
+            migration_gov_sigs: vec![0x5A; 64],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_import_carries_the_migration_authorization() {
+        for dry_run in [false, true] {
+            let mock = happy_path_mock();
+            let sent = mock.import_gov_sigs.clone();
+            let mut driver = CeremonyDriver::new(mock);
+            let params = CeremonyParams {
+                dry_run,
+                ..happy_params()
+            };
+            driver.run(&params).await.unwrap();
+            assert_eq!(*sent.lock().unwrap(), vec![0x5A; 64], "dry_run {dry_run}");
         }
     }
 

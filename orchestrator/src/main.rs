@@ -790,6 +790,35 @@ enum Command {
         out: Option<PathBuf>,
     },
 
+    /// One governance role's signature authorizing a state migration (an MRENCLAVE upgrade) from
+    /// one measurement to another on this escrow. The new enclave refuses to import without the
+    /// threshold of these. Combine the role signatures with `gov-combine-sigs` and pass the bundle
+    /// as migration_gov_sigs_hex in the /admin/path-a/migrate-state request.
+    SignPathaMigrateDescriptor {
+        /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
+        #[arg(long, alias = "role-key")]
+        key_file: PathBuf,
+        /// The cluster escrow r-address.
+        #[arg(long)]
+        escrow: String,
+        /// The running (old) measurement, 32-byte hex.
+        #[arg(long)]
+        mrenclave_old: String,
+        /// The upgrade (new) measurement, 32-byte hex.
+        #[arg(long)]
+        mrenclave_new: String,
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role).
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles.
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
+    },
+
     SignMrenclaveGovernDescriptor {
         /// ONE governance role's OpenSSH private key (ed25519), e.g. `<role-dir>/gov-role.key`.
         /// Run once per role; combine the outputs with `gov-combine-sigs`. A FILE, never argv.
@@ -2077,6 +2106,38 @@ async fn main() -> Result<()> {
                 std::fs::write(&o, format!("{}\n", hex::encode(&bundle)))
                     .with_context(|| format!("cannot write {}", o.display()))?;
             }
+            return Ok(());
+        }
+        Some(Command::SignPathaMigrateDescriptor {
+            key_file,
+            escrow,
+            mrenclave_old,
+            mrenclave_new,
+            expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
+        }) => {
+            let old = hex32_arg("--mrenclave-old", &mrenclave_old)?;
+            let new = hex32_arg("--mrenclave-new", &mrenclave_new)?;
+            let escrow_id = xrpl_signer::decode_xrpl_address(&escrow)
+                .context("--escrow must be a valid XRPL r-address")?;
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) = sign_descriptor::sign_patha_migrate_descriptor(
+                &key_pem, &escrow_id, &old, &new, &authority,
+            )?;
+            // What is being authorized, in full: the owner reads these, never a bare digest.
+            println!("authorizing a state migration (enclave upgrade)");
+            println!("escrow:              {escrow}");
+            println!("from (old) enclave:  {}", hex::encode(old));
+            println!("to (new) enclave:    {}", hex::encode(new));
+            println!("descriptor_digest:   {}", hex::encode(digest));
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
+            println!();
+            println!("Pass the bundle from `gov-combine-sigs` as migration_gov_sigs_hex in the");
+            println!("/admin/path-a/migrate-state request (dry run and real run alike).");
             return Ok(());
         }
         Some(Command::SignMrenclaveGovernDescriptor {
@@ -5359,8 +5420,15 @@ async fn cli_upgrade_corpus_ceremony(
     .await?;
     println!("corpus: NEW's measurement admitted onto OLD's allowlist");
 
-    let nonce =
-        upgrade_corpus::corpus_ceremony(old_url, new_url, mrenclave_new_hex, &signers).await?;
+    let nonce = upgrade_corpus::corpus_ceremony(
+        old_url,
+        new_url,
+        mrenclave_new_hex,
+        &signers,
+        escrow,
+        genesis_gov_key.as_deref(),
+    )
+    .await?;
     println!("corpus: ceremony COMPLETE, nonce={nonce}");
     Ok(())
 }

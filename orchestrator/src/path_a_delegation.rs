@@ -219,6 +219,7 @@ where
         ciphertext: &[u8],
         ephemeral_pk: &[u8; 33],
         tag: &[u8; 16],
+        gov_sigs: &[u8],
     ) -> Result<Vec<u8>> {
         self.http
             .import_state(
@@ -229,6 +230,7 @@ where
                 ciphertext,
                 ephemeral_pk,
                 tag,
+                gov_sigs,
             )
             .await
     }
