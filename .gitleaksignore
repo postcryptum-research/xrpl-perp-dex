@@ -14,7 +14,7 @@ orchestrator/src/deposit_spv.rs:generic-api-key:1052
 orchestrator/src/sign_descriptor.rs:private-key:55
 
 # Test-corpus value, not a live key.
-orchestrator/src/upgrade_corpus.rs:generic-api-key:592
+orchestrator/src/upgrade_corpus.rs:generic-api-key:630
 
 # Session keys of retired enclave test accounts (verified by sha256 comparison: none equals
 # a live session key).
