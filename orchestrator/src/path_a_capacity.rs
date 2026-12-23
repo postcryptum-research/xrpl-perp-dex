@@ -122,9 +122,12 @@ pub mod limits {
     /// current — frozen by the enclave as `PerpMetaLegacyB22` (240) when B23 appended 8 more
     /// bytes (below).
     pub const PERP_META_B22_LEN: u64 = 240;
-    /// β23 = β22 + 8 — CURRENT. One u64 appended (`price_publisher_restrict_seq`).
-    /// The enclave `static_assert(sizeof(PerpMeta) == 248)`; this mirror follows.
+    /// β23 = β22 + 8. One u64 appended (`price_publisher_restrict_seq`). No longer current —
+    /// frozen by the enclave as `PerpMetaLegacyB23` (248) when B24 appended the escrow posture.
     pub const PERP_META_B23_LEN: u64 = 248;
+    /// β24 = β23 + 24 — CURRENT. The escrow posture (2 × u32 + 2 × u64).
+    /// The enclave `static_assert(sizeof(PerpMeta) == 272)`; this mirror follows.
+    pub const PERP_META_B24_LEN: u64 = 272;
 
     // ── The incremental sealed-state store (enclave perp_state_manifest.h) ──
     /// `PERP_MANIFEST_V1_PLAIN_LEN` (`perp_state_sections.h`, static_assert == 15008): the
@@ -135,14 +138,17 @@ pub mod limits {
     /// The log snapshot inside the manifest carries the node's refusal record (the batches it
     /// retired or refused). Record v7 stores each retired batch's term, so the manifest
     /// plaintext grew again.
-    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 15008;
-    /// The manifest v1 plaintext of the build before that (refusal record v6): an enclave on
-    /// that build saved this length, and the current enclave loads it (the log snapshot reads
-    /// both). Classified as the same meta carrier, so a Path-A pre-flight on an OLD node of that
-    /// build still recognises its manifest.
-    pub const PERP_MANIFEST_V1_PREV_PLAIN_LEN: u64 = 14944;
+    /// B24 (the escrow posture in PerpMeta, +24) grew it again: 15008 -> 15032.
+    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 15032;
+    /// The manifest v1 plaintext of the build before that (PerpMeta B23, refusal record v7): the
+    /// live length before the escrow posture. An enclave on that build saved it, and the current
+    /// enclave loads it (the meta inside classifies as B23). Classified as the same meta carrier,
+    /// so a Path-A pre-flight on an OLD node of that build still recognises its manifest.
+    pub const PERP_MANIFEST_V1_PREV_PLAIN_LEN: u64 = 15008;
+    /// Refusal record v6 (before each entry's term). Kept for the same reason.
+    pub const PERP_MANIFEST_V1_PREV2_PLAIN_LEN: u64 = 14944;
     /// The manifest v1 plaintext before the refusal record was added. Kept for the same reason.
-    pub const PERP_MANIFEST_V1_PREV2_PLAIN_LEN: u64 = 14356;
+    pub const PERP_MANIFEST_V1_PREV3_PLAIN_LEN: u64 = 14356;
 }
 
 /// One limit check with the numbers behind the verdict.
@@ -266,8 +272,12 @@ pub enum MetaSchema {
     /// == 240: the β22 schema. Upgrades in place, zero-filling the appended trailing u64.
     /// Migratable — the OLD size for a β22 → β23 migration.
     LegacyB22,
-    /// == 248: the β23 schema. Already current — nothing to upgrade.
-    AlreadyB23,
+    /// == 248: the β23 schema. Upgrades in place, zero-filling the escrow posture (NONE: the
+    /// node co-signs no withdrawal until it proves a fresh posture). Migratable — the OLD size
+    /// for a β23 → β24 migration.
+    LegacyB23,
+    /// == 272: the β24 schema. Already current — nothing to upgrade.
+    AlreadyB24,
     /// `s<shard>_perp_manifest.sealed` with plaintext == `PERP_MANIFEST_V1_PLAIN_LEN`: the
     /// incremental store's manifest v1, which carries the current PerpMeta inline. The export
     /// reads meta, log and every chunk through it (verified against the manifest), so this is
@@ -362,7 +372,8 @@ fn classify_perp_meta(payload_len: Option<u64>) -> MetaSchema {
         Some(limits::PERP_META_B20_LEN) => MetaSchema::LegacyB20,
         Some(limits::PERP_META_B21_LEN) => MetaSchema::LegacyB21,
         Some(limits::PERP_META_B22_LEN) => MetaSchema::LegacyB22,
-        Some(limits::PERP_META_B23_LEN) => MetaSchema::AlreadyB23,
+        Some(limits::PERP_META_B23_LEN) => MetaSchema::LegacyB23,
+        Some(limits::PERP_META_B24_LEN) => MetaSchema::AlreadyB24,
         _ => MetaSchema::Unknown,
     }
 }
@@ -434,7 +445,8 @@ fn classify_manifest(payload_len: Option<u64>) -> MetaSchema {
         Some(
             limits::PERP_MANIFEST_V1_PLAIN_LEN
             | limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN
-            | limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN,
+            | limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN
+            | limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN,
         ) => MetaSchema::ManifestV1,
         _ => MetaSchema::Unknown,
     }
@@ -641,8 +653,9 @@ pub fn render(report: &CapacityReport) -> String {
                 MetaSchema::LegacyB20 => "β20 (208B) → upgrades to β21 (232B): zero-fills the F-3 funding clock + fill accumulators; funding re-arms on the first trigger",
                 MetaSchema::LegacyB21 => "β21 (232B) → upgrades to β22 (240B): zero-fills bad_debt (no shortfall booked yet)",
                 MetaSchema::LegacyB22 => "β22 (240B) → upgrades to β23 (248B): zero-fills the appended trailing u64",
-                MetaSchema::AlreadyB23 => "β23 (248B) → already current schema (no-op)",
-                MetaSchema::ManifestV1 => "incremental-store manifest v1 (15008B, or 14944B / 14356B from earlier builds) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
+                MetaSchema::LegacyB23 => "β23 (248B) → upgrades to β24 (272B): zero-fills the escrow posture; the node co-signs no withdrawal until it proves a fresh one",
+                MetaSchema::AlreadyB24 => "β24 (272B) → already current schema (no-op)",
+                MetaSchema::ManifestV1 => "incremental-store manifest v1 (15032B, or 15008B / 14944B / 14356B from earlier builds) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
                 MetaSchema::Unknown => {
                     "UNKNOWN size → NON-migratable — current load HARD-FAILS (STOP)"
                 }
@@ -865,12 +878,15 @@ mod tests {
         assert_eq!(limits::PERP_META_B21_LEN, 232);
         assert_eq!(limits::PERP_META_B22_LEN, 240);
         assert_eq!(limits::PERP_META_B23_LEN, 248);
-        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 15008);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 14944);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 14356);
+        assert_eq!(limits::PERP_META_B24_LEN, 272);
+        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 15032);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15008);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 14944);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 14356);
         // The manifest lengths only grow (strictly increasing). They are NOT 8-aligned: the
         // manifest is a packed record (14356 % 8 == 4), so alignment is not checked here.
         let man = [
+            limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PLAIN_LEN,
@@ -901,6 +917,7 @@ mod tests {
             limits::PERP_META_B21_LEN,
             limits::PERP_META_B22_LEN,
             limits::PERP_META_B23_LEN,
+            limits::PERP_META_B24_LEN,
         ];
         for w in all.windows(2) {
             assert!(
@@ -959,14 +976,25 @@ mod tests {
     }
 
     #[test]
-    fn perp_meta_already_b23_is_the_no_op() {
+    fn perp_meta_already_b24_is_the_no_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_sealed_meta(d, "s0_perp_meta.sealed", limits::PERP_META_B24_LEN);
+        let r = assess_accounts_dir(d).unwrap();
+        assert!(r.ok(), "β24 meta must pass: {}", render(&r));
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::AlreadyB24);
+        assert!(render(&r).contains("no-op"));
+    }
+
+    /// The live schema before the escrow posture must stay migratable (the OLD side of the bump).
+    #[test]
+    fn perp_meta_b23_is_migratable() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
         write_sealed_meta(d, "s0_perp_meta.sealed", limits::PERP_META_B23_LEN);
         let r = assess_accounts_dir(d).unwrap();
-        assert!(r.ok(), "β23 meta must pass: {}", render(&r));
-        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::AlreadyB23);
-        assert!(render(&r).contains("no-op"));
+        assert!(r.ok(), "β23 meta must be migratable: {}", render(&r));
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::LegacyB23);
     }
 
     /// The live β22 meta (240B) is the OLD side of the β23
@@ -1081,15 +1109,15 @@ mod tests {
         assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::LegacyB22);
     }
 
-    /// The current schema, stamped: plaintext 248 + 16 AAD = 264 payload → AlreadyB23.
+    /// The current schema, stamped: plaintext 272 + 16 AAD = 288 payload → AlreadyB24.
     #[test]
-    fn perp_meta_stamped_b23_current_is_the_no_op() {
+    fn perp_meta_stamped_b24_current_is_the_no_op() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
-        write_sealed_meta_aad(d, "s0_perp_meta.sealed", limits::PERP_META_B23_LEN, 16);
+        write_sealed_meta_aad(d, "s0_perp_meta.sealed", limits::PERP_META_B24_LEN, 16);
         let r = assess_accounts_dir(d).unwrap();
-        assert!(r.ok(), "a stamped β23 meta must pass: {}", render(&r));
-        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::AlreadyB23);
+        assert!(r.ok(), "a stamped β24 meta must pass: {}", render(&r));
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::AlreadyB24);
     }
 
     /// An implausibly large AAD (offsets that are not a real sealed header) must STOP.
@@ -1314,7 +1342,10 @@ mod tests {
         assert_eq!(r.perp_meta_findings.len(), 1, "{:?}", r.perp_meta_findings);
         assert_eq!(r.perp_meta_findings[0].file, "s0_perp_manifest.sealed");
         assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::ManifestV1);
-        assert_eq!(r.perp_meta_findings[0].payload_len, Some(15008));
+        assert_eq!(
+            r.perp_meta_findings[0].payload_len,
+            Some(limits::PERP_MANIFEST_V1_PLAIN_LEN)
+        );
         assert!(render(&r).contains("meta carrier"));
         assert!(!render(&r).contains("fresh / no perp state"));
     }
