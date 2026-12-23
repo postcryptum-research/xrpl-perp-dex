@@ -172,6 +172,51 @@ async fn prove_once(
 }
 
 /// The loop. Never exits.
+/// The enclave's `ESCROW_POSTURE_MAX_AGE_LEDGERS`: a GOOD verdict older than this, against the
+/// attested clock, gates withdrawals with `ERR_EXPIRED`.
+pub const MAX_AGE_LEDGERS: u64 = 2000;
+
+/// Raise the near-expiry alarm once no OK proof has been accepted for this long. At a fast 3 s per
+/// ledger the posture expires after 2000 × 3 s = 100 min; alarming at half of that leaves an operator
+/// time to act before withdrawals start refusing. Wall-clock on purpose: it must fire precisely when
+/// the proof path itself is what stalled.
+pub const NEAR_EXPIRY_AFTER: Duration = Duration::from_secs(MAX_AGE_LEDGERS * 3 / 2);
+
+/// Whether the near-expiry alarm is due, `since_ok` after the last accepted OK proof (or the start).
+pub fn near_expiry(since_ok: Duration) -> bool {
+    since_ok >= NEAR_EXPIRY_AFTER
+}
+
+/// The liveness alarm: GOOD expires silently into refused withdrawals, so say it before it does —
+/// and, once the gate already refuses with ERR_EXPIRED, say that.
+async fn liveness_check(perp: &PerpClient, since_ok: Duration) {
+    if !near_expiry(since_ok) {
+        return;
+    }
+    let gate = perp
+        .escrow_posture_status()
+        .await
+        .ok()
+        .and_then(|v| v["gate_rc"].as_i64());
+    if gate == Some(ERR_EXPIRED) {
+        error!(
+            metric = "escrow_posture_expired",
+            minutes_since_ok = since_ok.as_secs() / 60,
+            "ESCROW POSTURE EXPIRED: no fresh OK proof, so this node co-signs no withdrawal (-183) \
+             until the posture driver proves the escrow again"
+        );
+    } else {
+        error!(
+            metric = "escrow_posture_near_expiry",
+            minutes_since_ok = since_ok.as_secs() / 60,
+            gate = ?gate,
+            "escrow posture: no OK proof accepted for {} min; withdrawals start refusing (-183) when \
+             the last one is {MAX_AGE_LEDGERS} ledgers old — check the posture driver and its proof node",
+            since_ok.as_secs() / 60
+        );
+    }
+}
+
 pub async fn run_escrow_posture(cfg: PostureDriverConfig, perp: PerpClient) {
     let escrow_id = match crate::xrpl_signer::decode_xrpl_address(&cfg.fetch.escrow_account) {
         Ok(a) => a,
@@ -187,11 +232,13 @@ pub async fn run_escrow_posture(cfg: PostureDriverConfig, perp: PerpClient) {
     );
     // A short first delay so the attested clock has a ledger before the first proof is judged.
     let mut wait = Duration::from_secs(20);
+    let mut last_ok = std::time::Instant::now();
     loop {
         tokio::time::sleep(wait).await;
         wait = Duration::from_secs(cfg.interval_secs);
         match prove_once(&cfg, &perp, &escrow_id).await {
             Ok(Ok((state, ledger, _))) if state == "ok" => {
+                last_ok = std::time::Instant::now();
                 info!(
                     metric = "escrow_posture_ok_total",
                     ledger, "escrow posture proven OK"
@@ -227,12 +274,24 @@ pub async fn run_escrow_posture(cfg: PostureDriverConfig, perp: PerpClient) {
                 wait = Duration::from_secs(cfg.interval_secs.min(120));
             }
         }
+        liveness_check(&perp, last_ok.elapsed()).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_near_expiry_alarm_fires_well_before_a_fast_ledger_expiry() {
+        assert!(!near_expiry(Duration::from_secs(0)));
+        assert!(!near_expiry(NEAR_EXPIRY_AFTER - Duration::from_secs(1)));
+        assert!(near_expiry(NEAR_EXPIRY_AFTER));
+        // at 3 s ledgers the posture lasts MAX_AGE_LEDGERS * 3 s; the alarm is at half of it
+        assert_eq!(NEAR_EXPIRY_AFTER.as_secs() * 2, MAX_AGE_LEDGERS * 3);
+        // and it never waits less than several driver rounds (default interval 600 s)
+        assert!(NEAR_EXPIRY_AFTER.as_secs() >= 4 * 600);
+    }
 
     fn unhex<const N: usize>(h: &str) -> [u8; N] {
         let v = hex::decode(h).unwrap();
