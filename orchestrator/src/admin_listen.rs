@@ -41,6 +41,15 @@ pub fn is_socket_path(listen: &str) -> bool {
     listen.starts_with('/')
 }
 
+/// For a surface whose only access control is the socket's file permissions: refuse anything
+/// that is not a socket path, before binding.
+pub fn require_socket(flag: &str, listen: &str, why: &str) -> Result<()> {
+    if !is_socket_path(listen) {
+        bail!("--{flag} {listen:?}: served only on a unix socket (an absolute path); {why}");
+    }
+    Ok(())
+}
+
 /// Bind and serve an admin router, on a unix socket or a loopback TCP port.
 ///
 /// `flag` and `label` only shape the messages — an operator reading a refusal needs to know
