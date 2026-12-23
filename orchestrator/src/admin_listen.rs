@@ -35,6 +35,21 @@ use tracing::{info, warn};
 /// Mode the socket must end up with. Owner-only: group and other get nothing.
 const SOCKET_MODE: u32 = 0o600;
 
+/// True when `listen` names a unix socket (an absolute path) rather than a TCP address — the
+/// same rule `serve_admin` and `admin_call` apply.
+pub fn is_socket_path(listen: &str) -> bool {
+    listen.starts_with('/')
+}
+
+/// For a surface whose only access control is the socket's file permissions: refuse anything
+/// that is not a socket path, before binding.
+pub fn require_socket(flag: &str, listen: &str, why: &str) -> Result<()> {
+    if !is_socket_path(listen) {
+        bail!("--{flag} {listen:?}: served only on a unix socket (an absolute path); {why}");
+    }
+    Ok(())
+}
+
 /// Bind and serve an admin router, on a unix socket or a loopback TCP port.
 ///
 /// `flag` and `label` only shape the messages — an operator reading a refusal needs to know
@@ -45,7 +60,7 @@ pub async fn serve_admin(
     router: axum::Router,
     label: &str,
 ) -> Result<()> {
-    if listen.starts_with('/') {
+    if is_socket_path(listen) {
         serve_on_socket(flag, listen, router, label).await
     } else {
         serve_on_loopback_tcp(flag, listen, router, label).await
@@ -240,6 +255,18 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_socket_only_surface_refuses_tcp() {
+        assert!(super::require_socket("x", "/home/u/perp/adm/log.sock", "w").is_ok());
+        assert!(super::require_socket("x", "127.0.0.1:9302", "w").is_err());
+        assert!(super::require_socket("x", "[::1]:9302", "w").is_err());
+        assert!(
+            super::require_socket("x", "adm/log.sock", "w").is_err(),
+            "a relative path is not a socket path"
+        );
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

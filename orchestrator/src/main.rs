@@ -966,14 +966,14 @@ enum Command {
     /// follower keeps applying). Talks to this node's log admin listener (--log-propose-listen).
     /// Reversible with `log-resume`; a restart of the orchestrator clears it.
     LogQuiesce {
-        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        /// The log admin listener: the socket path given to --log-propose-listen.
         #[arg(long)]
         admin: String,
     },
 
     /// Log-mode upgrade tooling: resume THIS node's log producer after `log-quiesce`.
     LogResume {
-        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        /// The log admin listener: the socket path given to --log-propose-listen.
         #[arg(long)]
         admin: String,
     },
@@ -981,7 +981,7 @@ enum Command {
     /// Log-mode upgrade tooling: drop held E8/E9 set-change proposals from THIS node's book only
     /// (nothing is sent to the other members). Without --blob-sha256 every held one is dropped.
     LogProposalsDrop {
-        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        /// The log admin listener: the socket path given to --log-propose-listen.
         #[arg(long)]
         admin: String,
         /// The SHA-256 (hex) of the blob to drop, as the propose route answered.
@@ -1165,7 +1165,7 @@ struct RunArgs {
     #[arg(long)]
     log_xfer_same_platform: bool,
 
-    /// #225 G5: the admin listener (unix socket path, or a loopback port) for set-change proposals
+    /// #225 G5: the admin listener (a unix socket path; a TCP port is refused) for set-change proposals
     /// (`POST /v1/admin/log/propose`, E8 membership epoch / E9 MRENCLAVE allowlist) in log mode.
     #[arg(long)]
     log_propose_listen: Option<String>,
@@ -4185,6 +4185,17 @@ async fn main() -> Result<()> {
                             authority: gov_authority::GovAuthority::baked(),
                             slot: owner_dial_slot.clone(),
                         });
+                        // This surface carries no credential layer: its CLI callers (log-quiesce,
+                        // log-resume, log-proposals-drop, the allowlist / UNL-dial builders) send
+                        // unsigned requests, and the OS socket permission (0600 in a 0700 dir) is
+                        // the control. A loopback TCP port has no such control (any local process,
+                        // an SSRF), so it is refused here rather than served unauthenticated.
+                        admin_listen::require_socket(
+                            "log-propose-listen",
+                            &addr,
+                            "a loopback TCP port would leave quiesce/resume/drop and the set-change \
+                             proposals unauthenticated",
+                        )?;
                         let router = log_propose::router(tx)
                             .merge(log_quiesce::router(quiesce.clone()))
                             .merge(log_propose::drop_router(drop_tx))

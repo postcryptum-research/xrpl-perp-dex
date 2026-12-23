@@ -226,7 +226,7 @@ A Path-A upgrade of a log-mode cluster needs every member to export the **same**
 A member that exports one batch behind an uncertified batch cannot catch that batch up after the
 upgrade, so the cut is made explicit: quiesce, then a preflight, then the parallel ceremony.
 The commands below are orchestrator subcommands; `--admin` is the node's log admin listener (the
-value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: operator-only),
+value of `--log-propose-listen`, a unix socket at mode 0600: operator-only; a TCP port is refused at start),
 `--member` is a member's public API base URL (repeat it for every member).
 
 1. **Deploy the orchestrator** carrying this tooling on all 3 nodes (still on OLD enclaves),
