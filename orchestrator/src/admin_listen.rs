@@ -35,6 +35,12 @@ use tracing::{info, warn};
 /// Mode the socket must end up with. Owner-only: group and other get nothing.
 const SOCKET_MODE: u32 = 0o600;
 
+/// True when `listen` names a unix socket (an absolute path) rather than a TCP address — the
+/// same rule `serve_admin` and `admin_call` apply.
+pub fn is_socket_path(listen: &str) -> bool {
+    listen.starts_with('/')
+}
+
 /// Bind and serve an admin router, on a unix socket or a loopback TCP port.
 ///
 /// `flag` and `label` only shape the messages — an operator reading a refusal needs to know
@@ -45,7 +51,7 @@ pub async fn serve_admin(
     router: axum::Router,
     label: &str,
 ) -> Result<()> {
-    if listen.starts_with('/') {
+    if is_socket_path(listen) {
         serve_on_socket(flag, listen, router, label).await
     } else {
         serve_on_loopback_tcp(flag, listen, router, label).await
