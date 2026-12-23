@@ -7,7 +7,6 @@
 mod admin_listen;
 mod api;
 mod attested_clock;
-mod escrow_posture;
 mod auth;
 mod balance_pages; // the enclave balance route, read page by page (positions_offset / positions_next)
 mod bind_auth; // REQ-20: the binder's PERP_BIND_AUTH_v1 statement (deposit binding)
@@ -21,6 +20,7 @@ mod dkg_coordinate;
 mod election;
 mod enclave_ready;
 mod enclave_store_codes; // the enclave's incremental sealed-state store codes (-230..-241)
+mod escrow_posture;
 mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
@@ -2184,7 +2184,13 @@ async fn main() -> Result<()> {
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
             let (digest, sig) = sign_descriptor::sign_escrow_posture_clear_descriptor(
-                &key_pem, &escrow_id, clear_epoch, bad_ledger, bad_reasons, &gen, &authority,
+                &key_pem,
+                &escrow_id,
+                clear_epoch,
+                bad_ledger,
+                bad_reasons,
+                &gen,
+                &authority,
             )?;
             println!("authorizing a node to resume withdrawals after a NOT-OK escrow posture");
             println!("escrow:                  {escrow}");

@@ -259,7 +259,8 @@ pub fn sign_escrow_posture_clear_descriptor(
     if clear_epoch == 0 {
         bail!("clear_epoch starts at 1 (the node's clear_epoch + 1)");
     }
-    let digest = crate::escrow_posture::clear_digest(escrow, clear_epoch, bad_ledger, bad_reasons, gen);
+    let digest =
+        crate::escrow_posture::clear_digest(escrow, clear_epoch, bad_ledger, bad_reasons, gen);
     let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
     Ok((digest, sig))
 }

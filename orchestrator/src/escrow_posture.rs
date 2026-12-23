@@ -35,12 +35,16 @@ pub const ERR_CLEAR: i64 = -186;
 /// What a posture refusal code means, for logs and the operator.
 pub fn posture_cause(rc: i64) -> Option<&'static str> {
     Some(match rc {
-        ERR_STALE => "the proof is older than the last proven posture or the sealed signer-list update",
+        ERR_STALE => {
+            "the proof is older than the last proven posture or the sealed signer-list update"
+        }
         ERR_NONE => "no escrow posture has been proven on this node yet",
         ERR_EXPIRED => "the last proven posture is too old against the attested clock",
         ERR_BAD => "the escrow posture is BAD and latched until a governance clear",
         ERR_NO_CLOCK => "the node has no attested clock yet",
-        ERR_CLEAR => "the governance clear was refused (not BAD, wrong epoch, or not enough role signatures)",
+        ERR_CLEAR => {
+            "the governance clear was refused (not BAD, wrong epoch, or not enough role signatures)"
+        }
         _ => return None,
     })
 }
@@ -139,7 +143,11 @@ impl PostureDriverConfig {
 
 /// One round: fetch an attested ledger with both proofs and hand it to the enclave.
 /// Returns the enclave's answer (state name, ledger) or its refusal code.
-async fn prove_once(cfg: &PostureDriverConfig, perp: &PerpClient, escrow_id: &[u8; 20]) -> Result<Result<(String, u64, u64), i64>> {
+async fn prove_once(
+    cfg: &PostureDriverConfig,
+    perp: &PerpClient,
+    escrow_id: &[u8; 20],
+) -> Result<Result<(String, u64, u64), i64>> {
     let targets = [
         (PROOF_KIND_ACCOUNTROOT, accountroot_keylet(escrow_id)),
         (PROOF_KIND_SIGNERLIST, signerlist_keylet(escrow_id)),
@@ -184,7 +192,10 @@ pub async fn run_escrow_posture(cfg: PostureDriverConfig, perp: PerpClient) {
         wait = Duration::from_secs(cfg.interval_secs);
         match prove_once(&cfg, &perp, &escrow_id).await {
             Ok(Ok((state, ledger, _))) if state == "ok" => {
-                info!(metric = "escrow_posture_ok_total", ledger, "escrow posture proven OK");
+                info!(
+                    metric = "escrow_posture_ok_total",
+                    ledger, "escrow posture proven OK"
+                );
             }
             Ok(Ok((state, ledger, reasons))) => {
                 error!(
@@ -205,7 +216,10 @@ pub async fn run_escrow_posture(cfg: PostureDriverConfig, perp: PerpClient) {
                 let cause = posture_cause(rc)
                     .or_else(|| crate::attested_clock::spv_cause(rc))
                     .unwrap_or("(no cause name for this code)");
-                warn!(metric = "escrow_posture_refused_total", rc, cause, "escrow posture proof refused");
+                warn!(
+                    metric = "escrow_posture_refused_total",
+                    rc, cause, "escrow posture proof refused"
+                );
                 wait = Duration::from_secs(cfg.interval_secs.min(120));
             }
             Err(e) => {
@@ -230,7 +244,8 @@ mod tests {
     /// The live testnet escrow's indexes, as the ledger itself reports them.
     #[test]
     fn keylets_match_the_ledger() {
-        let esc = crate::xrpl_signer::decode_xrpl_address("rpKBUWCTejLt9HvfvosTqPpFx1cptvwXzx").unwrap();
+        let esc =
+            crate::xrpl_signer::decode_xrpl_address("rpKBUWCTejLt9HvfvosTqPpFx1cptvwXzx").unwrap();
         assert_eq!(esc, unhex::<20>("0E682058A333F23A27C9DA0EBF8977C90AB705AB"));
         assert_eq!(
             hex::encode_upper(accountroot_keylet(&esc)),
@@ -255,12 +270,22 @@ mod tests {
             hex::encode_upper(clear_digest(&esc, 1, 734448, 0x4, &gen)),
             "E54EC47D0C0629CB1CB960AC0D8C47FC2B1222C05D258CCD3281A33A76B8E30C"
         );
-        assert_ne!(clear_digest(&esc, 2, 734448, 0x4, &gen), clear_digest(&esc, 1, 734448, 0x4, &gen));
+        assert_ne!(
+            clear_digest(&esc, 2, 734448, 0x4, &gen),
+            clear_digest(&esc, 1, 734448, 0x4, &gen)
+        );
     }
 
     #[test]
     fn posture_codes_have_distinct_causes() {
-        let codes = [ERR_STALE, ERR_NONE, ERR_EXPIRED, ERR_BAD, ERR_NO_CLOCK, ERR_CLEAR];
+        let codes = [
+            ERR_STALE,
+            ERR_NONE,
+            ERR_EXPIRED,
+            ERR_BAD,
+            ERR_NO_CLOCK,
+            ERR_CLEAR,
+        ];
         let mut seen = std::collections::HashSet::new();
         for c in codes {
             assert!(seen.insert(posture_cause(c).unwrap()));
