@@ -416,7 +416,7 @@ The role keys and the threshold are **baked into the enclave measurement** (`Eth
 
 Changing the role keys is therefore a measurement change: one PR updates both files (`scripts/gov-roles.sh bake-snippet` prints both tables), and the new measurement ships through a Path-A bump. The allowlist entry for the new measurement is signed under the authority of the **running** measurement; from the bump on, the new measurement's authority applies.
 
-Current content in source: three roles, threshold 2. Role 1 is the existing governance key; roles 2 and 3 were generated on 2026-12-22 by their holders, each on their own machine. A measurement trusts this authority only from the Path-A bump that ships it; measurements built before that trust role 1 alone at threshold 1. The orchestrator test `baked_authority_equals_the_enclave_bake_input` requires both tables to match (`docs/vectors/enclave-gov-authority-baked.h` is the enclave file verbatim).
+Current content in source: three roles, threshold 2. Role 1 is the existing governance key; roles 2 and 3 were generated on 2026-12-22 by their holders, each on their own machine. A measurement trusts this authority only from the Path-A bump that ships it; measurements built before that trust role 1 alone at threshold 1. The testnet cluster runs a 2-of-3 measurement since the Path-A bump of 2026-12-23. The orchestrator test `baked_authority_equals_the_enclave_bake_input` requires both tables to match (`docs/vectors/enclave-gov-authority-baked.h` is the enclave file verbatim).
 
 ### 13.5 Practice flow
 
@@ -460,3 +460,12 @@ scripts/gov-roles.sh combine-roster --roster cluster_roster.v4.toml   # writes c
 `sign-log-unl-policy-descriptor` signs the replicated log's own domain; a `sign-unl-policy-descriptor` signature (a node's own chain) is refused by the log, and the reverse. The anchor must land within 256 ledgers below the ledger the entry proves, so sign with a recent validated ledger and propose promptly; the leader drops a held step whose anchor fell behind, and the roles sign again.
 
 Each `sign` refuses a key that is not one of the target measurement's roles. `combine` refuses unless every signature verifies, is by a role, is over the same descriptor, and at least the threshold of distinct roles signed. A role directory can be copied to another machine for another person; nothing else changes.
+
+### 13.6 Operating under the 2-of-3 authority
+
+Every governance decision the running measurement checks needs at least two role signatures over the exact descriptor. Three consequences for operators:
+
+- **Before a node joins.** A join is checked against the current signer-list epoch: the descriptor of that epoch (the same op, epoch, previous digest and set hash that founded it) must carry signatures of at least two roles. If the epoch was signed under an older, single-role measurement, the role holders sign that descriptor again before the join; the join is refused otherwise.
+- **Unattended re-signing.** Any automation that signs on a schedule (for example a freshness-anchor re-pin) must produce a bundle of at least two role signatures. A single-role job is refused by the enclave; it stays disabled until it signs with enough roles.
+- **Upgrade evidence.** During a Path-A bump keep a per-node listing of the new accounts directory taken before the first boot of the new measurement. Its first save replaces imported legacy file names with its own slots, so a file count taken after that boot differs; the earlier listing lets you name each changed file.
+
