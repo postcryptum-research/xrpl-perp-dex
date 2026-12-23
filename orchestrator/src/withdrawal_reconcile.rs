@@ -1095,9 +1095,11 @@ pub enum LogVerdict {
     Expired,
     /// not decidable yet (window open, or an earlier slot is still in flight)
     Pending,
-    /// S is ahead of the escrow's Sequence and L has passed: the Payment can never land, but R-b
-    /// proves only the row AT the escrow's Sequence (perp_withdraw_spv.cpp:140-149), so no E6 can
-    /// settle this row while the slot below it stays unconsumed. Reported, not guessed.
+    /// S is ahead of the escrow's Sequence and L has passed: the Payment can never land (the
+    /// account must reach S first, and L is behind the validated ledger). The same R-b proof
+    /// settles it: the enclave refunds EVERY row at or above the proven Sequence whose L is behind
+    /// the proven ledger (perp_pending_refund_expired), not only the row at the Sequence — so a
+    /// stranded row is refunded even while the slot below it is still live.
     Stranded,
 }
 
@@ -1686,23 +1688,16 @@ pub async fn reconcile_sweep_log(
                 continue;
             }
             LogVerdict::Stranded => {
-                summary.anomaly += 1;
-                summary.not_provable.push(if check_crossing {
-                    crate::log_cut::BlockedRow {
-                        sequence: s,
-                        reason:
-                            "stranded: no Payment landed at S, so nothing proves it historically"
-                                .into(),
-                    }
-                } else {
-                    not_checked(s)
-                });
-                tracing::error!(
+                warn!(
                     sequence = s,
                     escrow_sequence = escrow_seq,
-                    "log withdrawal sweep: the Payment at S can no longer land, but the slot below it                      is unconsumed, so no R-b proof reaches this row; it needs an operator"
+                    "log withdrawal sweep: the Payment at S can no longer land (L passed, the escrow \
+                     never reached S); proving the escrow Sequence so the row is refunded"
                 );
-                continue;
+                fetch_spv_bundle(&cfg.rb_fetch)
+                    .await
+                    .map(|b| (crate::log_entry::WD_ROLLBACK_EXPIRED, b))
+                    .map_err(|e| format!("R-b XSPV bundle fetch failed: {e:#}"))
             }
             LogVerdict::Consumed => {
                 summary.landed += 1;
