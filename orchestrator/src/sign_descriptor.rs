@@ -244,6 +244,26 @@ pub fn sign_patha_migrate_descriptor(
     Ok((digest, sig))
 }
 
+/// One role's signature authorizing this node's enclave to clear a latched NOT-OK escrow posture
+/// (`escrow_posture::clear_digest`): bound to the exact NOT-OK event (its ledger and reasons), the
+/// next clear counter, and the generation. Same key and same refusal as every other governance signature.
+pub fn sign_escrow_posture_clear_descriptor(
+    key_pem: &str,
+    escrow: &[u8; 20],
+    clear_epoch: u64,
+    bad_ledger: u64,
+    bad_reasons: u32,
+    gen: &crate::mrenclave_governance::GovContext,
+    authority: &GovAuthority,
+) -> Result<([u8; 32], [u8; 64])> {
+    if clear_epoch == 0 {
+        bail!("clear_epoch starts at 1 (the node's clear_epoch + 1)");
+    }
+    let digest = crate::escrow_posture::clear_digest(escrow, clear_epoch, bad_ledger, bad_reasons, gen);
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
+    Ok((digest, sig))
+}
+
 /// The ed25519 public key an OpenSSH role key file derives to.
 pub fn role_pub_of_key(key_pem: &str) -> Result<[u8; 32]> {
     let seed = parse_openssh_ed25519_seed(key_pem)?;

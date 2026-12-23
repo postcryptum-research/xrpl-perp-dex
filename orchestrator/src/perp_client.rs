@@ -281,6 +281,30 @@ impl PerpClient {
         self.get("/perp/attested-clock/status").await
     }
 
+    /// Escrow posture — hand the enclave an 'XSPV' blob with the escrow's AccountRoot and
+    /// SignerList proofs; it judges and keeps the verdict (see `escrow_posture`).
+    pub async fn escrow_posture_verify(&self, proof_blob: &[u8]) -> Result<Value> {
+        self.post(
+            "/perp/escrow-posture/verify",
+            serde_json::json!({ "proof_blob": hex::encode(proof_blob) }),
+        )
+        .await
+    }
+
+    /// Escrow posture — the enclave's current verdict and what its withdrawal gate answers now.
+    pub async fn escrow_posture_status(&self) -> Result<Value> {
+        self.get("/perp/escrow-posture/status").await
+    }
+
+    /// Escrow posture — the governance-role clear of a latched NOT-OK verdict.
+    pub async fn escrow_posture_clear(&self, clear_epoch: u64, gov_sigs: &[u8]) -> Result<Value> {
+        self.post(
+            "/perp/escrow-posture/clear",
+            serde_json::json!({ "clear_epoch": clear_epoch, "gov_sigs": hex::encode(gov_sigs) }),
+        )
+        .await
+    }
+
     /// Trusted-price — which publishers are anchored, and therefore WHICH PRICE PATH IS
     /// LIVE. `threshold` is non-zero exactly when the signed path is compiled in; the
     /// enclave ties the two with a `static_assert` so this cannot drift. Asking rather

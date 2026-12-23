@@ -7,6 +7,7 @@
 mod admin_listen;
 mod api;
 mod attested_clock;
+mod escrow_posture;
 mod auth;
 mod balance_pages; // the enclave balance route, read page by page (positions_offset / positions_next)
 mod bind_auth; // REQ-20: the binder's PERP_BIND_AUTH_v1 statement (deposit binding)
@@ -794,6 +795,56 @@ enum Command {
     /// one measurement to another on this escrow. The new enclave refuses to import without the
     /// threshold of these. Combine the role signatures with `gov-combine-sigs` and pass the bundle
     /// as migration_gov_sigs_hex in the /admin/path-a/migrate-state request.
+    /// Escrow posture: ONE governance role's signature authorizing a node's enclave to clear a
+    /// latched NOT-OK escrow posture. Read clear_epoch (+1), ledger and reasons from the node's
+    /// `GET /v1/perp/escrow-posture/status`, the generation from `/version` and the signer-list epoch
+    /// digest. Run once per role; combine with `gov-combine-sigs`; submit with `escrow-posture-clear`.
+    SignEscrowPostureClearDescriptor {
+        /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
+        #[arg(long, alias = "role-key")]
+        key_file: PathBuf,
+        /// The cluster escrow r-address.
+        #[arg(long)]
+        escrow: String,
+        /// The node's clear_epoch + 1.
+        #[arg(long)]
+        clear_epoch: u64,
+        /// The ledger of the NOT-OK verdict (status `ledger`).
+        #[arg(long)]
+        bad_ledger: u64,
+        /// The NOT-OK reasons bitmask (status `reasons`).
+        #[arg(long)]
+        bad_reasons: u32,
+        /// MRENCLAVE of the enclave that will verify this (its /version), 32-byte hex.
+        #[arg(long)]
+        governing_mrenclave: String,
+        /// That enclave's signer-list epoch digest, 32-byte hex.
+        #[arg(long)]
+        membership_epoch_digest: String,
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role).
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles.
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
+    },
+
+    /// Escrow posture: submit the combined role signatures to THIS node's enclave. Run on the node.
+    EscrowPostureClear {
+        #[arg(long, default_value = "https://localhost:9088/v1")]
+        enclave_url: String,
+        /// The node's clear_epoch + 1 (the value the roles signed).
+        #[arg(long)]
+        clear_epoch: u64,
+        /// `descriptor_sigs_hex` from `gov-combine-sigs`.
+        #[arg(long)]
+        gov_sigs_hex: String,
+    },
+
     SignPathaMigrateDescriptor {
         /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
         #[arg(long, alias = "role-key")]
@@ -2106,6 +2157,74 @@ async fn main() -> Result<()> {
                 std::fs::write(&o, format!("{}\n", hex::encode(&bundle)))
                     .with_context(|| format!("cannot write {}", o.display()))?;
             }
+            return Ok(());
+        }
+        Some(Command::SignEscrowPostureClearDescriptor {
+            key_file,
+            escrow,
+            clear_epoch,
+            bad_ledger,
+            bad_reasons,
+            governing_mrenclave,
+            membership_epoch_digest,
+            expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
+        }) => {
+            let escrow_id = xrpl_signer::decode_xrpl_address(&escrow)
+                .context("--escrow must be a valid XRPL r-address")?;
+            let gen = mrenclave_governance::GovContext {
+                governing_mrenclave: hex32_arg("--governing-mrenclave", &governing_mrenclave)?,
+                membership_epoch_digest: hex32_arg(
+                    "--membership-epoch-digest",
+                    &membership_epoch_digest,
+                )?,
+            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) = sign_descriptor::sign_escrow_posture_clear_descriptor(
+                &key_pem, &escrow_id, clear_epoch, bad_ledger, bad_reasons, &gen, &authority,
+            )?;
+            println!("authorizing a node to resume withdrawals after a NOT-OK escrow posture");
+            println!("escrow:                  {escrow}");
+            println!("clear epoch:             {clear_epoch}");
+            println!("not-OK at ledger:        {bad_ledger}");
+            println!(
+                "not-OK reasons:          {bad_reasons} (1 master key enabled, 2 regular key, 4 signer list differs)"
+            );
+            println!(
+                "governing mrenclave:     {}",
+                hex::encode(gen.governing_mrenclave)
+            );
+            println!(
+                "membership epoch digest: {}",
+                hex::encode(gen.membership_epoch_digest)
+            );
+            println!("descriptor_digest:   {}", hex::encode(digest));
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
+            println!();
+            println!("Only sign after the escrow is confirmed back under the signer set: the node");
+            println!("still waits for a fresh OK proof before it co-signs again.");
+            return Ok(());
+        }
+        Some(Command::EscrowPostureClear {
+            enclave_url,
+            clear_epoch,
+            gov_sigs_hex,
+        }) => {
+            let sigs = hex::decode(gov_sigs_hex.trim().trim_start_matches("0x"))
+                .context("--gov-sigs-hex must be hex")?;
+            anyhow::ensure!(
+                !sigs.is_empty() && sigs.len() % 64 == 0,
+                "--gov-sigs-hex must be 64 bytes per role"
+            );
+            let perp = PerpClient::new(&enclave_url)?;
+            let r = perp.escrow_posture_clear(clear_epoch, &sigs).await?;
+            println!("{r}");
+            let st = perp.escrow_posture_status().await?;
+            println!("{st}");
             return Ok(());
         }
         Some(Command::SignPathaMigrateDescriptor {
@@ -4701,6 +4820,16 @@ async fn main() -> Result<()> {
     } else {
         withdrawal_reconcile::ReconcileLoopConfig::from_env(&escrow_address)
     };
+    // Escrow posture: every node proves the escrow's on-ledger spend authority to its OWN enclave,
+    // which co-signs withdrawals only while that proof is recent and OK. Not sequencer-gated.
+    match escrow_posture::PostureDriverConfig::from_env(&escrow_address) {
+        Some(pcfg) => {
+            tokio::spawn(escrow_posture::run_escrow_posture(pcfg, perp.clone()));
+        }
+        None => warn!(
+            "escrow posture driver OFF (PERP_ESCROW_POSTURE=0): this node's enclave co-signs no withdrawal"
+        ),
+    }
     if deposit_cfg.is_some() || clock_cfg.is_some() || reconcile_cfg.is_some() {
         // The UNION of whatever both configs name, deduplicated. Either driver alone is
         // enough to want the collector, and if both are on they should not open the same

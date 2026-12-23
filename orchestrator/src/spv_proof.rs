@@ -1275,6 +1275,129 @@ async fn proof_via_ledger_data(
 }
 
 pub async fn fetch_spv_bundle(cfg: &SpvFetchConfig) -> Result<Vec<u8>> {
+    let (header, datas, seq, ah) = fetch_attested_ledger(cfg).await?;
+    // 3. escrow AccountRoot proof — host-side reconstruction from a STANDARD node's
+    //    `ledger_data` (node-free, patch-free): rebuild the full state SHAMap and read the
+    //    inclusion path off it. The enclave re-verifies independently, and `verify_inclusion`
+    //    below self-checks the rebuilt path against the validator-signed `account_hash`, so a
+    //    reconstruction bug FAILS here, never forges. If a node will not serve the full state,
+    //    fall back to a patched node's getProofPath — both producers are UNTRUSTED; only the
+    //    account_hash match makes a proof good.
+    // Two UNTRUSTED producers; only the account_hash match makes a proof good. Prefer
+    // getProofPath (one tiny path) for our patched proof node, else rebuild from a full
+    // `ledger_data` dump for a standard node. A miss on the preferred producer falls through
+    // to the other, so a mis-set flag costs latency, never correctness.
+    let proof = if cfg.prefer_getproofpath {
+        match proof_via_getproofpath(cfg, seq, &ah).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(seq, err = %format!("{e:#}"), "#131 SPV: getProofPath failed — trying ledger_data");
+                proof_via_ledger_data(cfg, seq, &ah).await?
+            }
+        }
+    } else {
+        match proof_via_ledger_data(cfg, seq, &ah).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(seq, err = %format!("{e:#}"), "#131 SPV: ledger_data failed — trying getProofPath");
+                proof_via_getproofpath(cfg, seq, &ah).await?
+            }
+        }
+    };
+
+    // 4. assemble the XSPV blob.
+    build_xspv_blob(&header, &datas, &[proof])
+}
+
+/// W-4: one XSPV blob with a state proof for EACH `(kind, index)` target, all under the same
+/// quorum-attested ledger (the enclave refuses proofs that do not chain to one header). The
+/// indexes are computed by the caller from the escrow address; the enclave re-derives them and
+/// ignores ours. Same two untrusted producers as [`fetch_spv_bundle`], each proof self-checked
+/// against the signed `account_hash` before it ships.
+pub async fn fetch_state_proofs_bundle(
+    cfg: &SpvFetchConfig,
+    targets: &[(u8, [u8; 32])],
+) -> Result<(u64, Vec<u8>)> {
+    let (header, datas, seq, ah) = fetch_attested_ledger(cfg).await?;
+    let via_gpp = if cfg.prefer_getproofpath {
+        let mut out = Vec::new();
+        let mut ok = true;
+        for (kind, idx) in targets {
+            match proof_by_index_via_getproofpath(cfg, seq, idx, *kind).await {
+                Ok(p) if verify_inclusion(&p, &ah) => out.push(p),
+                Ok(_) => {
+                    tracing::warn!(seq, "W-4 SPV: getProofPath proof does not hash to account_hash — trying ledger_data");
+                    ok = false;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(seq, err = %format!("{e:#}"), "W-4 SPV: getProofPath failed — trying ledger_data");
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some(out)
+    } else {
+        None
+    };
+    let proofs = match via_gpp {
+        Some(p) => p,
+        None => {
+            let objects = fetch_state_objects(&cfg.http_url, seq).await?;
+            let map = StateShaMap::build(objects)?;
+            let mut out = Vec::with_capacity(targets.len());
+            for (kind, idx) in targets {
+                let mut p = map.state_proof(idx)?;
+                p.kind = *kind;
+                if !verify_inclusion(&p, &ah) {
+                    bail!("ledger_data reconstruction did not hash to the ledger's account_hash");
+                }
+                out.push(p);
+            }
+            out
+        }
+    };
+    Ok((seq, build_xspv_blob(&header, &datas, &proofs)?))
+}
+
+/// A state entry's proof by its SHAMap index from a PATCHED node's getProofPath.
+async fn proof_by_index_via_getproofpath(
+    cfg: &SpvFetchConfig,
+    seq: u64,
+    index: &[u8; 32],
+    kind: u8,
+) -> Result<XspvProof> {
+    for _ in 0..10u32 {
+        let r = http_rpc(
+            &cfg.http_url,
+            "ledger_entry",
+            serde_json::json!({"index": hex::encode_upper(index), "ledger_index": seq, "binary": true, "proof": true}),
+        )
+        .await
+        .context("ledger_entry proof fetch")?;
+        if let Some(arr) = r.get("proof_path").and_then(|p| p.as_array()) {
+            let path: Vec<Vec<u8>> = arr
+                .iter()
+                .map(|v| hex::decode(v.as_str().unwrap_or_default()).context("proof node hex"))
+                .collect::<Result<_>>()?;
+            let p = proof_from_getproofpath(&path, kind)?;
+            if &p.leaf_index != index {
+                bail!("getProofPath served a different entry than the one asked for");
+            }
+            return Ok(p);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    bail!("node served no getProofPath (not a patched node)")
+}
+
+/// Steps 1–2 shared by every state-proof bundle: collect validations until one ledger reaches
+/// `cfg.quorum`, fetch that ledger's header, and check it hashes to the attested hash.
+/// Returns (header, the admitted validation blobs, ledger seq, account_hash).
+async fn fetch_attested_ledger(
+    cfg: &SpvFetchConfig,
+) -> Result<([u8; HEADER_LEN], Vec<Vec<u8>>, u64, [u8; 32])> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1355,39 +1478,8 @@ pub async fn fetch_spv_bundle(cfg: &SpvFetchConfig) -> Result<Vec<u8>> {
         bail!("serialized header does not hash to the validated ledger_hash");
     }
     let seq = as_u64(&ledger["ledger_index"]).context("ledger_index")?;
-
-    // 3. escrow AccountRoot proof — host-side reconstruction from a STANDARD node's
-    //    `ledger_data` (node-free, patch-free): rebuild the full state SHAMap and read the
-    //    inclusion path off it. The enclave re-verifies independently, and `verify_inclusion`
-    //    below self-checks the rebuilt path against the validator-signed `account_hash`, so a
-    //    reconstruction bug FAILS here, never forges. If a node will not serve the full state,
-    //    fall back to a patched node's getProofPath — both producers are UNTRUSTED; only the
-    //    account_hash match makes a proof good.
     let ah = hex32(ledger, "account_hash")?;
-    // Two UNTRUSTED producers; only the account_hash match makes a proof good. Prefer
-    // getProofPath (one tiny path) for our patched proof node, else rebuild from a full
-    // `ledger_data` dump for a standard node. A miss on the preferred producer falls through
-    // to the other, so a mis-set flag costs latency, never correctness.
-    let proof = if cfg.prefer_getproofpath {
-        match proof_via_getproofpath(cfg, seq, &ah).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(seq, err = %format!("{e:#}"), "#131 SPV: getProofPath failed — trying ledger_data");
-                proof_via_ledger_data(cfg, seq, &ah).await?
-            }
-        }
-    } else {
-        match proof_via_ledger_data(cfg, seq, &ah).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(seq, err = %format!("{e:#}"), "#131 SPV: ledger_data failed — trying getProofPath");
-                proof_via_getproofpath(cfg, seq, &ah).await?
-            }
-        }
-    };
-
-    // 4. assemble the XSPV blob.
-    build_xspv_blob(&header, &datas, &[proof])
+    Ok((header, datas, seq, ah))
 }
 
 #[cfg(test)]
