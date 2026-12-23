@@ -255,6 +255,18 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_socket_only_surface_refuses_tcp() {
+        assert!(super::require_socket("x", "/home/u/perp/adm/log.sock", "w").is_ok());
+        assert!(super::require_socket("x", "127.0.0.1:9302", "w").is_err());
+        assert!(super::require_socket("x", "[::1]:9302", "w").is_err());
+        assert!(
+            super::require_socket("x", "adm/log.sock", "w").is_err(),
+            "a relative path is not a socket path"
+        );
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

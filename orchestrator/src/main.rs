@@ -4066,13 +4066,12 @@ async fn main() -> Result<()> {
                         // unsigned requests, and the OS socket permission (0600 in a 0700 dir) is
                         // the control. A loopback TCP port has no such control (any local process,
                         // an SSRF), so it is refused here rather than served unauthenticated.
-                        if !admin_listen::is_socket_path(&addr) {
-                            anyhow::bail!(
-                                "--log-propose-listen {addr:?}: this admin surface is served only on a \
-                                 unix socket (an absolute path); a loopback TCP port would leave \
-                                 quiesce/resume/drop and the set-change proposals unauthenticated"
-                            );
-                        }
+                        admin_listen::require_socket(
+                            "log-propose-listen",
+                            &addr,
+                            "a loopback TCP port would leave quiesce/resume/drop and the set-change \
+                             proposals unauthenticated",
+                        )?;
                         let router = log_propose::router(tx)
                             .merge(log_quiesce::router(quiesce.clone()))
                             .merge(log_propose::drop_router(drop_tx))
