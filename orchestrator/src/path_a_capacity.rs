@@ -1352,10 +1352,12 @@ mod tests {
 
     #[test]
     fn a_manifest_saved_by_an_earlier_build_is_the_meta_carrier_too() {
-        // 14944: refusal record v6, the build the live cluster runs. 14356: before the record.
+        // 15008: meta B23, the build the live cluster runs. 14944: refusal record v6. 14356: before
+        // the record.
         for (len, want) in [
-            (limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 14944),
-            (limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 14356),
+            (limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15008),
+            (limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 14944),
+            (limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 14356),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let d = tmp.path();

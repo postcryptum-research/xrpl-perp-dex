@@ -1184,7 +1184,7 @@ mod tests {
             "-299 is the farthest cause"
         );
         // the gaps are gaps, not causes
-        for gap in [24i64, 50, 98] {
+        for gap in [25i64, 50, 98] {
             assert_eq!(
                 spv_cause(SPV_HOST_RC_BASE - gap),
                 None,
