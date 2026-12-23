@@ -53,7 +53,6 @@ mod membership_coordinator;
 mod membership_http;
 mod membership_projection;
 mod membership_submit;
-mod membership_sync;
 mod mesh_attest; // peer-mesh attestation freshness: challenge-response bookkeeping
 mod mrenclave_governance;
 mod node_deploy;
