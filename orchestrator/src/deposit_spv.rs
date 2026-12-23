@@ -500,6 +500,18 @@ pub struct DepositDriverConfig {
     /// Seconds between scans. A ledger closes roughly every 4s, so anything under that
     /// just re-reads the same ledger.
     pub scan_interval_secs: u64,
+    /// Where the scanner records the next ledger to scan (`PERP_DEPOSIT_SCAN_CURSOR_FILE`; in log
+    /// mode main defaults it into the log store dir). A restart resumes there instead of at the
+    /// tip, so the ledgers that closed while the scanner was down are scanned, not skipped.
+    pub cursor_path: Option<std::path::PathBuf>,
+    /// Where the scanner records escrow payments it could not prove (JSON lines), next to the
+    /// cursor when not set (`PERP_DEPOSIT_UNPROVEN_FILE`).
+    pub unproven_path: Option<std::path::PathBuf>,
+    /// A patched getProofPath node holding a RECENT anchor's state, for the historical proof
+    /// (`PERP_DEPOSIT_HISTORICAL_PROOF_URL`, else `PERP_WITHDRAWAL_RECONCILE_PROOF_URL`).
+    pub historical_proof_url: Option<String>,
+    /// Full validations an anchor needs before it is used (`PERP_WITHDRAWAL_RECONCILE_QUORUM`, 5).
+    pub historical_quorum: usize,
 }
 
 impl DepositDriverConfig {
@@ -541,6 +553,19 @@ impl DepositDriverConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(8),
+            cursor_path: std::env::var("PERP_DEPOSIT_SCAN_CURSOR_FILE")
+                .ok()
+                .map(std::path::PathBuf::from),
+            unproven_path: std::env::var("PERP_DEPOSIT_UNPROVEN_FILE")
+                .ok()
+                .map(std::path::PathBuf::from),
+            historical_proof_url: std::env::var("PERP_DEPOSIT_HISTORICAL_PROOF_URL")
+                .ok()
+                .or_else(|| std::env::var("PERP_WITHDRAWAL_RECONCILE_PROOF_URL").ok()),
+            historical_quorum: std::env::var("PERP_WITHDRAWAL_RECONCILE_QUORUM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
         })
     }
 }
@@ -767,17 +792,133 @@ pub fn pool_proof(
     )
 }
 
+/// The next ledger to scan, persisted. Read once at start; written after every ledger scanned.
+pub fn load_cursor(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Write the cursor atomically (temp file + rename): a crash mid-write leaves the old value,
+/// never a torn one that would parse as some other ledger.
+pub fn save_cursor(path: &std::path::Path, next: u64) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{next}\n"))
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename onto {}", path.display()))?;
+    Ok(())
+}
+
+/// Where a (re)started scanner begins. With a cursor it resumes there, so the ledgers that closed
+/// while it was down are scanned in order before any newer one: the enclave credits nothing below
+/// its watermark minus LAG, so skipping ahead would make every deposit in the gap uncreditable for
+/// good. Without one (first start) it begins at the tip. A cursor ahead of the tip (an endpoint
+/// lagging) waits for the tip rather than skipping.
+pub fn start_ledger(cursor: Option<u64>, validated: u64) -> u64 {
+    cursor.unwrap_or(validated)
+}
+
+/// How many times a ledger whose historical proof cannot be built is retried (one scan interval
+/// apart) before it is recorded as unproven and the scanner moves on.
+pub const HISTORICAL_ATTEMPTS: u32 = 30;
+
+/// The escrow payments in a ledger the enclave could credit at all: a validated, successful Payment
+/// of native XRP (Amount is a drops string). Only these are recorded as unproven — a failed or
+/// non-XRP payment would be refused anyway, and counting it would raise a false alarm.
+pub fn creditable_hits(ledger_json: &serde_json::Value, hits: &[usize]) -> Vec<String> {
+    let Some(txs) = ledger_json["ledger"]["transactions"].as_array() else {
+        return Vec::new();
+    };
+    hits.iter()
+        .filter_map(|i| txs.get(*i))
+        .filter(|t| t["metaData"]["TransactionResult"] == "tesSUCCESS" && t["Amount"].is_string())
+        .map(|t| t["hash"].as_str().unwrap_or("?").to_string())
+        .collect()
+}
+
+/// Append one unproven ledger to the operator's list (JSON lines). The deposits in it are real and
+/// held in the escrow; the line is what an operator reconciles them from.
+fn record_unproven(path: Option<&std::path::Path>, ledger: u64, txs: &[String], why: &str) {
+    tracing::error!(ledger, txs = ?txs, reason = %why,
+        "deposit-spv: UNPROVEN deposit(s) — the escrow holds them but no proof could be built; \
+         recorded for operator reconciliation (metric=deposit_unproven)");
+    let Some(p) = path else { return };
+    let line = serde_json::json!({"ledger": ledger, "txs": txs, "reason": why}).to_string() + "\n";
+    use std::io::Write;
+    let r = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = r {
+        tracing::error!(path = %p.display(), error = %format!("{e:#}"), "deposit-spv: could not record the unproven deposit");
+    }
+}
+
+/// The historical-proof path: a proof node, a quorum for the anchor, and this node's enclave to ask
+/// whether it takes the historical deposit entry at all.
+pub struct HistoricalCtx {
+    pub proof_url: String,
+    pub quorum: usize,
+    pub enclave: crate::log_client::LogClient,
+}
+
+/// Why a ledger was not scanned.
+#[derive(Debug)]
+pub enum ScanError {
+    /// Try again next interval (transient, or the pool is full).
+    Retry(anyhow::Error),
+    /// The ledger has escrow payments but no buffered validations, and no historical proof could be
+    /// built. Carries the creditable tx hashes and the reason.
+    NoValidations { txs: Vec<String>, why: String },
+}
+
+/// The NoValidations case travelling inside an anyhow error out of `scan_one_ledger`.
+#[derive(Debug)]
+struct NoValidationsErr {
+    txs: Vec<String>,
+    why: String,
+}
+impl std::fmt::Display for NoValidationsErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no proof for {} creditable payment(s): {}",
+            self.txs.len(),
+            self.why
+        )
+    }
+}
+impl std::error::Error for NoValidationsErr {}
+
+/// Split a scan error into the two cases the loop treats differently.
+pub fn classify_scan_error(e: anyhow::Error) -> ScanError {
+    match e.downcast::<NoValidationsErr>() {
+        Ok(n) => ScanError::NoValidations {
+            txs: n.txs,
+            why: n.why,
+        },
+        Err(e) => ScanError::Retry(e),
+    }
+}
+
 pub async fn run_deposit_scanner(
     cfg: DepositDriverConfig,
     sink: DepositSink,
     buffer: std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
+    hist: Option<HistoricalCtx>,
 ) {
     let http = reqwest::Client::new();
-    // In-memory, deliberately. The enclave's watermark is the durable record of what has
-    // been credited, and it refuses anything at or below it — so a restart that rescans
-    // costs a handful of AlreadySettled refusals and nothing else. Persisting a cursor
-    // here would add a second source of truth that can disagree with the first.
-    let mut next_ledger: Option<u64> = None;
+    // PERSISTED. It used to start at the tip on every restart, on the theory that the
+    // enclave's watermark was the durable record — but the watermark records what was CREDITED, and
+    // a ledger never scanned is never credited: the gap between the last scanned ledger and the tip
+    // at restart was skipped silently. The cursor is only a resume point; the enclave still decides.
+    let mut next_ledger: Option<u64> = cfg.cursor_path.as_deref().and_then(load_cursor);
+    if let Some(c) = next_ledger {
+        tracing::info!(
+            cursor = c,
+            "deposit-spv: resuming from the persisted cursor"
+        );
+    }
+    let mut attempts: (u64, u32) = (0, 0);
 
     loop {
         // First endpoint that answers. Unlike the clock there is no "newest" to prefer here:
@@ -804,7 +945,7 @@ pub async fn run_deposit_scanner(
                 continue;
             }
         };
-        let start = *next_ledger.get_or_insert(validated);
+        let start = *next_ledger.get_or_insert(start_ledger(None, validated));
         if start > validated {
             // Caught up to the validated tip: sleep ONE interval waiting for new ledgers.
             // The sleep lives HERE, not at the top of the loop, so it fires only when there
@@ -822,20 +963,152 @@ pub async fn run_deposit_scanner(
         // per-ledger RPC round-trip, and stay at the tip. This does not sprint through "hundreds":
         // next_ledger starts AT the validated tip on (re)start, so no large backlog accumulates,
         // and empty ledgers are cheap (one RPC + a tx-set scan, no enclave work).
-        match scan_one_ledger(&http, &primary, &cfg, &sink, &buffer, start).await {
-            Ok(()) => next_ledger = Some(start + 1),
-            Err(e) => {
-                // Do NOT advance. A ledger that failed for a transient reason must be
-                // retried, and one that failed permanently will keep failing loudly
-                // rather than being skipped silently — a skipped ledger is a deposit
-                // nobody will ever notice was lost. Back off one interval so a persistent
-                // failure (e.g. evicted validations needing reconciliation) is not a tight loop.
-                tracing::warn!(ledger = start, error = %format!("{e:#}"),
+        let advance =
+            match scan_one_ledger(&http, &primary, &cfg, &sink, &buffer, hist.as_ref(), start)
+                .await
+                .map_err(classify_scan_error)
+            {
+                Ok(()) => true,
+                Err(ScanError::NoValidations { txs, why }) => {
+                    if attempts.0 != start {
+                        attempts = (start, 0);
+                    }
+                    attempts.1 += 1;
+                    if txs.is_empty() {
+                        true // nothing the enclave could credit: not a loss, not an alarm
+                    } else if attempts.1 >= HISTORICAL_ATTEMPTS {
+                        record_unproven(cfg.unproven_path.as_deref(), start, &txs, &why);
+                        true
+                    } else {
+                        tracing::warn!(ledger = start, attempt = attempts.1, reason = %why,
+                                   "deposit-spv: no proof for this ledger yet, will retry");
+                        tokio::time::sleep(std::time::Duration::from_secs(cfg.scan_interval_secs))
+                            .await;
+                        false
+                    }
+                }
+                Err(ScanError::Retry(e)) => {
+                    // Do NOT advance. A ledger that failed for a transient reason must be
+                    // retried, and one that failed permanently will keep failing loudly
+                    // rather than being skipped silently — a skipped ledger is a deposit
+                    // nobody will ever notice was lost. Back off one interval so a persistent
+                    // failure (e.g. evicted validations needing reconciliation) is not a tight loop.
+                    tracing::warn!(ledger = start, error = %format!("{e:#}"),
                                "deposit-spv: ledger scan failed, will retry");
-                tokio::time::sleep(std::time::Duration::from_secs(cfg.scan_interval_secs)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(cfg.scan_interval_secs))
+                        .await;
+                    false
+                }
+            };
+        if advance {
+            next_ledger = Some(start + 1);
+            if let Some(p) = cfg.cursor_path.as_deref() {
+                if let Err(e) = save_cursor(p, start + 1) {
+                    // Not fatal for this run (the in-memory cursor is right); a restart would resume
+                    // from the older value and rescan — AlreadySettled, never a skip.
+                    tracing::error!(error = %format!("{e:#}"), "deposit-spv: could not persist the scan cursor");
+                }
             }
         }
     }
+}
+
+/// The historical proofs for the escrow payments of a ledger whose validations were not buffered,
+/// pooled for the log. Every way this cannot be done is a `NoValidationsErr` (the loop retries it a
+/// bounded number of times, then records it as unproven and moves on); a full pool or a failed read
+/// is an ordinary error (retried, never skipped).
+#[allow(clippy::too_many_arguments)]
+async fn pool_historical(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    sink: &DepositSink,
+    buffer: &std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
+    hist: Option<&HistoricalCtx>,
+    expanded: &serde_json::Value,
+    hits: &[usize],
+    index: u64,
+    ledger_hash: &str,
+) -> Result<()> {
+    let txs = creditable_hits(expanded, hits);
+    let none = |why: String| {
+        anyhow::Error::new(NoValidationsErr {
+            txs: txs.clone(),
+            why,
+        })
+    };
+    if txs.is_empty() {
+        // only payments the enclave would refuse anyway: nothing to prove, nothing to record
+        return Err(none(format!("ledger {ledger_hash}: no creditable payment")));
+    }
+    let DepositSink::Log(pool) = sink else {
+        return Err(none(
+            "no buffered validations; the direct deposit ecall has no historical proof".into(),
+        ));
+    };
+    let Some(h) = hist else {
+        return Err(none(
+            "no buffered validations and no historical proof node (PERP_DEPOSIT_HISTORICAL_PROOF_URL)".into(),
+        ));
+    };
+    match h.enclave.deposit_historical().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(none(
+                "this node's enclave does not take the historical deposit entry".into(),
+            ))
+        }
+        Err(e) => bail!("reading this node's enclave capabilities: {e}"),
+    }
+    let (anchor_hash, anchor_vals) = buffer
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .newest_with(h.quorum)
+        .ok_or_else(|| none("no recent ledger with a full quorum buffered yet".into()))?;
+    let jb: serde_json::Value = http
+        .post(rpc_url)
+        .json(&serde_json::json!({"method": "ledger", "params": [
+            {"ledger_index": index, "transactions": true, "expand": true, "binary": true}]}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let src = crate::withdrawal_historical::HistoricalSources {
+        history_url: rpc_url,
+        proof_url: &h.proof_url,
+    };
+    for &idx in hits {
+        let parts = tx_proof_parts(&jb["result"], idx)
+            .with_context(|| format!("tx {idx} of ledger {index}"))?;
+        let blob = crate::withdrawal_historical::build_historical_proof(
+            http,
+            &src,
+            &anchor_hash,
+            &anchor_vals,
+            &jb["result"],
+            idx,
+        )
+        .await
+        .map_err(|e| none(format!("historical proof build failed: {e:#}")))?;
+        let tx = hex::encode_upper(parts.tx_id);
+        match pool_proof(
+            pool,
+            DepositProof {
+                blob,
+                tx_id: parts.tx_id,
+                ledger_index: u32::try_from(index).context("ledger index above u32")?,
+            },
+        ) {
+            crate::log_deposit::Offered::New => {
+                tracing::info!(ledger = index, tx = %tx, anchor = %anchor_hash,
+                "deposit-spv: HISTORICAL proof pooled for the replicated log")
+            }
+            crate::log_deposit::Offered::Full => {
+                bail!("the log deposit pool is full; tx {tx} of ledger {index} waits")
+            }
+            crate::log_deposit::Offered::Known | crate::log_deposit::Offered::Settled => {}
+        }
+    }
+    Ok(())
 }
 
 /// The first endpoint that answers a trivial query. Tried in order; the list is short and a
@@ -865,6 +1138,7 @@ async fn scan_one_ledger(
     cfg: &DepositDriverConfig,
     sink: &DepositSink,
     buffer: &std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
+    hist: Option<&HistoricalCtx>,
     index: u64,
 ) -> Result<()> {
     // Expanded JSON first, to find the payments cheaply without parsing binary.
@@ -893,13 +1167,21 @@ async fn scan_one_ledger(
         b.get(&ledger_hash).cloned()
     };
     let Some(validations) = validations else {
-        // We were not listening when this ledger was validated. Said plainly, because
-        // the deposit is now uncreditable through SPV and needs a human — silently
-        // moving on would lose it.
-        bail!(
-            "no buffered validations for ledger {index} ({ledger_hash}) —              {} escrow payment(s) in it cannot be proven and need reconciliation",
-            hits.len()
-        );
+        // We were not listening when this ledger was validated (a restart, a dropped stream).
+        // Prove it historically — a recent anchor we DO hold validations for, then the
+        // ancestor chain down to this ledger — instead of losing it.
+        return pool_historical(
+            http,
+            rpc_url,
+            sink,
+            buffer,
+            hist,
+            result,
+            &hits,
+            index,
+            &ledger_hash,
+        )
+        .await;
     };
 
     // Binary for the transaction bytes: the tree is rebuilt from what the validators
@@ -980,6 +1262,86 @@ fn unhex(s: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cursor_round_trips_and_a_restart_resumes_there_not_at_the_tip() {
+        let dir = std::env::temp_dir().join(format!("dep-cursor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("deposit-scan.cursor");
+        assert_eq!(super::load_cursor(&p), None, "no file: no cursor");
+        super::save_cursor(&p, 734_500).unwrap();
+        assert_eq!(super::load_cursor(&p), Some(734_500));
+        assert!(
+            !p.with_extension("tmp").exists(),
+            "the temp file is renamed away"
+        );
+        // resumes at the cursor even when the tip is far ahead: the gap is scanned, not skipped
+        assert_eq!(
+            super::start_ledger(super::load_cursor(&p), 740_000),
+            734_500
+        );
+        // a cursor ahead of a lagging endpoint's tip waits for it rather than skipping
+        assert_eq!(super::start_ledger(Some(740_001), 740_000), 740_001);
+        assert_eq!(
+            super::start_ledger(None, 740_000),
+            740_000,
+            "first start: the tip"
+        );
+        std::fs::write(&p, "garbage").unwrap();
+        assert_eq!(
+            super::load_cursor(&p),
+            None,
+            "an unreadable cursor is none, never some other ledger"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_creditable_payments_count_as_unproven() {
+        let j = serde_json::json!({"ledger": {"transactions": [
+            {"hash": "A", "Amount": "1000000", "metaData": {"TransactionResult": "tesSUCCESS"}},
+            {"hash": "B", "Amount": "1000000", "metaData": {"TransactionResult": "tecNO_DST_INSUF_XRP"}},
+            {"hash": "C", "Amount": {"currency": "USD", "value": "1", "issuer": "r"},
+             "metaData": {"TransactionResult": "tesSUCCESS"}},
+        ]}});
+        assert_eq!(
+            super::creditable_hits(&j, &[0, 1, 2]),
+            vec!["A".to_string()]
+        );
+        assert!(super::creditable_hits(&j, &[1, 2]).is_empty());
+        assert!(
+            super::creditable_hits(&j, &[7]).is_empty(),
+            "an index past the list is nothing"
+        );
+    }
+
+    #[test]
+    fn a_missing_proof_is_told_apart_from_a_transient_failure() {
+        let n = anyhow::Error::new(super::NoValidationsErr {
+            txs: vec!["A".into()],
+            why: "w".into(),
+        });
+        match super::classify_scan_error(n.context("scanning ledger 5")) {
+            super::ScanError::NoValidations { txs, why } => {
+                assert_eq!(txs, vec!["A".to_string()]);
+                assert_eq!(why, "w");
+            }
+            other => panic!("a wrapped NoValidations must still classify as one: {other:?}"),
+        }
+        assert!(matches!(
+            super::classify_scan_error(anyhow::anyhow!("the log deposit pool is full")),
+            super::ScanError::Retry(_)
+        ));
+    }
+
+    #[test]
+    fn a_historical_proof_travels_as_type_14_and_a_live_one_as_e4() {
+        let h = crate::log_entry::encode_deposit(b"XHWF\x01rest");
+        let l = crate::log_entry::encode_deposit(b"XDEP\x01rest");
+        assert_eq!(h[0], crate::log_entry::TYPE_DEPOSIT_HISTORICAL);
+        assert_eq!(l[0], crate::log_entry::TYPE_DEPOSIT);
+        assert_eq!(h.len(), l.len(), "the same 32-byte body");
+    }
+
     /// Proves OUR CLIENT can reach the public validations stream — not that the endpoint
     /// serves it.
     ///

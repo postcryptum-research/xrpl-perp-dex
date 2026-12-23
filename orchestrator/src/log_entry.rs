@@ -52,6 +52,9 @@ pub const TYPE_MANIFESTS: u8 = 4;
 pub const TYPE_UNL_POLICY: u8 = 5;
 pub const TYPE_DEPOSIT_BINDING: u8 = 6;
 pub const TYPE_DEPOSIT: u8 = 7;
+/// A deposit in a ledger whose validations were not kept; the proof is XHWF (a recent
+/// anchor + the ancestor chain). Same 32-byte body as E4.
+pub const TYPE_DEPOSIT_HISTORICAL: u8 = 14;
 pub const TYPE_WITHDRAW_RESERVE: u8 = 8;
 pub const TYPE_WITHDRAW_SETTLE: u8 = 9;
 
@@ -270,10 +273,20 @@ pub fn encode_unl_policy(p: &UnlPolicy, blob: &[u8]) -> Vec<u8> {
     v
 }
 
-/// E4: the DEPOSIT entry for an SPV proof (the XDEP transport, the same bytes the direct ecall takes).
+/// The entry type a deposit proof travels in: an XHWF (historical) proof is type 14, anything else
+/// (XDEP) is E4. The enclave checks the transport against the type, so a wrong pairing only refuses.
+pub fn deposit_type_for(proof: &[u8]) -> u8 {
+    if proof.starts_with(b"XHWF") {
+        TYPE_DEPOSIT_HISTORICAL
+    } else {
+        TYPE_DEPOSIT
+    }
+}
+
+/// E4 (or its historical twin, by the proof's magic): the DEPOSIT entry for an SPV proof.
 pub fn encode_deposit(proof: &[u8]) -> Vec<u8> {
     use sha2::Digest;
-    let mut v = header(TYPE_DEPOSIT, DEPOSIT_LEN);
+    let mut v = header(deposit_type_for(proof), DEPOSIT_LEN);
     v.extend_from_slice(&sha2::Sha256::digest(proof));
     v
 }
