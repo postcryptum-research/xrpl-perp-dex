@@ -222,6 +222,28 @@ pub fn sign_log_genesis_descriptor(
     Ok((digest, sig))
 }
 
+/// One role's signature authorizing a state migration from `mrenclave_old` to `mrenclave_new` on
+/// `escrow` (`membership_canonical::compute_patha_migrate_digest`). Same key and same refusal as
+/// every other governance signature.
+pub fn sign_patha_migrate_descriptor(
+    key_pem: &str,
+    escrow: &[u8; 20],
+    mrenclave_old: &[u8; 32],
+    mrenclave_new: &[u8; 32],
+    authority: &GovAuthority,
+) -> Result<([u8; 32], [u8; 64])> {
+    if mrenclave_old == mrenclave_new {
+        bail!("the old and new measurements are the same: there is nothing to migrate");
+    }
+    let digest = crate::membership_canonical::compute_patha_migrate_digest(
+        escrow,
+        mrenclave_old,
+        mrenclave_new,
+    );
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
+    Ok((digest, sig))
+}
+
 /// The ed25519 public key an OpenSSH role key file derives to.
 pub fn role_pub_of_key(key_pem: &str) -> Result<[u8; 32]> {
     let seed = parse_openssh_ed25519_seed(key_pem)?;
@@ -414,6 +436,47 @@ mod tests {
     /// sign_mrenclave_govern_descriptor (expecting that key's own pub, as for a test measurement)
     /// -> the 64-byte signature verifies under that pub over EXACTLY the digest the enclave
     /// re-derives.
+    #[test]
+    fn patha_migrate_descriptor_signs_the_enclave_digest_and_refuses_strays() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let seed = [0x43u8; 32];
+        let pem = synth_openssh_key(&seed);
+        let derived = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let (digest, sig) = sign_patha_migrate_descriptor(
+            &pem,
+            &[0x0A; 20],
+            &[0x0D; 32],
+            &[0x0E; 32],
+            &one(derived),
+        )
+        .expect("a role key signs");
+        assert_eq!(
+            hex::encode(digest),
+            "61e45123d164f1a3450f78922ce8d7c3195f732e1399dd05930a266ec87f856b",
+            "the enclave's pinned digest"
+        );
+        let vk = VerifyingKey::from_bytes(&derived).unwrap();
+        assert!(vk.verify(&digest, &Signature::from_bytes(&sig)).is_ok());
+        // not a role key
+        assert!(sign_patha_migrate_descriptor(
+            &synth_openssh_key(&[0x44; 32]),
+            &[0x0A; 20],
+            &[0x0D; 32],
+            &[0x0E; 32],
+            &one(derived)
+        )
+        .is_err());
+        // nothing to migrate
+        assert!(sign_patha_migrate_descriptor(
+            &pem,
+            &[0x0A; 20],
+            &[0x0D; 32],
+            &[0x0D; 32],
+            &one(derived)
+        )
+        .is_err());
+    }
+
     #[test]
     fn mrenclave_govern_descriptor_signature_verifies_over_the_enclave_digest() {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};

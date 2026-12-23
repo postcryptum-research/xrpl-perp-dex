@@ -75,6 +75,10 @@ pub struct MigrateStateRequest {
     pub expected_log_seq: Option<u64>,
     #[serde(default)]
     pub expected_log_chain_hash_hex: Option<String>,
+    /// The governance bundle authorizing this migration (`sign-patha-migrate-descriptor` per role,
+    /// `gov-combine-sigs`). The new enclave refuses to import without it.
+    #[serde(default)]
+    pub migration_gov_sigs_hex: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +167,23 @@ async fn handle_migrate_state(
         Ok(c) => c,
         Err(e) => return refuse(format!("{e:#}")),
     };
+    let migration_gov_sigs =
+        match req.migration_gov_sigs_hex.as_deref() {
+            None => return refuse(
+                "migration_gov_sigs_hex is required: the new enclave imports only a migration the \
+             governance key authorized (sign-patha-migrate-descriptor, then gov-combine-sigs)"
+                    .to_string(),
+            ),
+            Some(h) => match hex::decode(h.trim_start_matches("0x")) {
+                Ok(b) if !b.is_empty() && b.len() % 64 == 0 => b,
+                _ => {
+                    return refuse(
+                        "migration_gov_sigs_hex must be hex, a non-empty multiple of 64 bytes"
+                            .to_string(),
+                    )
+                }
+            },
+        };
     let ports = (|| -> anyhow::Result<(u16, u16)> {
         let old_port = crate::node_deploy::port_of_base(&old_base)?;
         let new_port = crate::node_deploy::port_of_base(&new_base)?;
@@ -223,6 +244,7 @@ async fn handle_migrate_state(
         new_api_base: new_base,
         dry_run,
         expected_log_cut,
+        migration_gov_sigs,
     };
 
     match driver.run(&params).await {
