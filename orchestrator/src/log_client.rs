@@ -459,6 +459,12 @@ pub fn wd_settle_kind5_capability(v: &Value) -> bool {
     capability(v, "wd_settle_kind5")
 }
 
+/// `capabilities.deposit_historical`: the enclave takes the historical deposit entry.
+/// Only a present `true` counts, so an older enclave reads as not capable.
+pub fn deposit_historical_capability(v: &Value) -> bool {
+    capability(v, "deposit_historical")
+}
+
 /// `capabilities.wd_settle_kind6` (R-f proven historically), read the same way: only a present
 /// `true` counts, so an enclave that predates kind 6 reads as not capable.
 pub fn wd_settle_kind6_capability(v: &Value) -> bool {
@@ -1157,6 +1163,15 @@ impl LogClient {
 
     /// Whether this enclave settles withdrawal kind 5 (R-f): `/version` `capabilities.wd_settle_kind5`.
     /// An enclave that predates the capability map reports nothing, which is false.
+    /// This enclave's `capabilities.deposit_historical`.
+    pub async fn deposit_historical(&self) -> Result<bool, LogError> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        let v = self
+            .send(self.client.get(format!("{root}/version")))
+            .await?;
+        Ok(deposit_historical_capability(&v))
+    }
+
     pub async fn wd_settle_kind5(&self) -> Result<bool, LogError> {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
         let v = self

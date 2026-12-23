@@ -5385,7 +5385,9 @@ mod producer_loop_tests {
                     .unwrap()
                     .push((began, entry.to_vec(), blob.to_vec()));
             }
-            if entry[0] == crate::log_entry::TYPE_DEPOSIT {
+            if entry[0] == crate::log_entry::TYPE_DEPOSIT
+                || entry[0] == crate::log_entry::TYPE_DEPOSIT_HISTORICAL
+            {
                 assert_eq!(
                     entry,
                     crate::log_entry::encode_deposit(blob),

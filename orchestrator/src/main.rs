@@ -4685,7 +4685,17 @@ async fn main() -> Result<()> {
     // The attested-clock driver consumes the SAME validation stream (trusted-price part
     // (2) step 3), so the collector is started when EITHER driver is on and the buffer is
     // shared. Two collectors on one rippled would double the subscription for no gain.
-    let deposit_cfg = deposit_spv::DepositDriverConfig::from_env(&escrow_address);
+    let mut deposit_cfg = deposit_spv::DepositDriverConfig::from_env(&escrow_address);
+    // In log mode the scan cursor and the unproven list default into the log store dir,
+    // so every log node resumes where it stopped without extra configuration.
+    if let (Some(d), Some(dir)) = (deposit_cfg.as_mut(), cli.log_store_dir.as_ref()) {
+        if d.cursor_path.is_none() {
+            d.cursor_path = Some(dir.join("deposit-scan.cursor"));
+        }
+        if d.unproven_path.is_none() {
+            d.unproven_path = Some(dir.join("deposit-unproven.jsonl"));
+        }
+    }
     // F1 (REQ-e2e-deposit-auth-surface-gaps, auditor ruling 2026-10-15): when this node runs
     // SPV deposits, the per-node SPV scanner is the SOLE crediting path. The legacy credit
     // path in the tick loop stands down so exactly one path ever credits a deposit (no
@@ -4737,7 +4747,27 @@ async fn main() -> Result<()> {
                 Some(pool) => deposit_spv::DepositSink::Log(pool),
                 None => deposit_spv::DepositSink::Enclave(perp.clone()),
             };
-            tokio::spawn(deposit_spv::run_deposit_scanner(dcfg, sink, buffer.clone()));
+            let hist = match (&sink, dcfg.historical_proof_url.clone()) {
+                (deposit_spv::DepositSink::Log(_), Some(proof_url)) => {
+                    Some(deposit_spv::HistoricalCtx {
+                        proof_url,
+                        quorum: dcfg.historical_quorum,
+                        enclave: log_client::LogClient::new(&cli.enclave_url)?,
+                    })
+                }
+                _ => None,
+            };
+            info!(
+                cursor = ?dcfg.cursor_path,
+                historical = hist.is_some(),
+                "deposit-spv: scan cursor and historical proofs"
+            );
+            tokio::spawn(deposit_spv::run_deposit_scanner(
+                dcfg,
+                sink,
+                buffer.clone(),
+                hist,
+            ));
             info!("deposit-spv ENABLED — scanner PER-NODE (each node SPV-verifies + credits its own enclave; E 2026-10-14)");
         }
         let log_sweep = match (reconcile_cfg, log_settle_pool.clone()) {
