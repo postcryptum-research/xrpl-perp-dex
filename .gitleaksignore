@@ -8,7 +8,7 @@
 docs/frontend-api-guide.md:generic-api-key:475
 
 # Public validator master key inside a recorded XRPL validation frame (test vector).
-orchestrator/src/deposit_spv.rs:generic-api-key:1052
+orchestrator/src/deposit_spv.rs:generic-api-key:1414
 
 # PEM "BEGIN ... PRIVATE KEY" marker constant used by the parser; no key material.
 orchestrator/src/sign_descriptor.rs:private-key:55

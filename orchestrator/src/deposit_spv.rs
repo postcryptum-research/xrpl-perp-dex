@@ -849,7 +849,7 @@ fn record_unproven(path: Option<&std::path::Path>, ledger: u64, txs: &[String], 
         .open(p)
         .and_then(|mut f| f.write_all(line.as_bytes()));
     if let Err(e) = r {
-        tracing::error!(path = %p.display(), error = %e, "deposit-spv: could not record the unproven deposit");
+        tracing::error!(path = %p.display(), error = %format!("{e:#}"), "deposit-spv: could not record the unproven deposit");
     }
 }
 
