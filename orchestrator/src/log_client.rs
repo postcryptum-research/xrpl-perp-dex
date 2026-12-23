@@ -1065,6 +1065,23 @@ impl LogClient {
         Ok(())
     }
 
+    /// Hand the enclave a quorum certificate (`bundle`: the APPLIED share entries) over ITS OWN head. The
+    /// enclave builds the digest from its own head and view, so the host names no seq or chain. Withdrawal
+    /// signing in log mode requires a certified head, and the enclave forgets it at every start.
+    pub async fn note_certified(
+        &self,
+        bundle: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/note_certified",
+            json!({"bundle": hex::encode(bundle), "account_id": account_id, "session_key": hex::encode(session_key)}),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The leader's APPLIED share over its own head batch `batch` (`sig`: this node's member signature
     /// entry over it, as commit returned it), signed by the enclave only against `share`, another
     /// member's APPLIED share entry over the same batch and view, and only while the batch is live on
