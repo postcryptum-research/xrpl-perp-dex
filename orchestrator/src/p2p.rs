@@ -526,6 +526,16 @@ pub enum MembershipApplyPayload {
         attesting_signers: Vec<MembershipSignerWire>,
         #[serde(default)]
         attesting_quorum: u32,
+        /// The governance descriptor of this transition (op, member, signatures), retained with the
+        /// tuple so a newcomer's enclave can check it (it seals a set it did not see being formed only
+        /// with it). `#[serde(default)]`: an older node's Seal carries none, and a join from it fails
+        /// closed in the newcomer's enclave until the next change.
+        #[serde(default)]
+        desc_op: u8,
+        #[serde(default)]
+        desc_member_hex: String,
+        #[serde(default)]
+        descriptor_sigs_hex: String,
     },
     /// Apply `ecall_record_projection_confirmation` locally (the validated
     /// SignerListSet projection of the just-sealed epoch).
@@ -575,6 +585,10 @@ pub enum MembershipApplyPayload {
         signers: Vec<MembershipSignerWire>,
         quorum: u32,
         quorum_bundle_hex: String,
+        /// The founding SET descriptor's governance signature(s): the enclave seals the founding set
+        /// only with it. Missing on the wire = empty = the enclave refuses.
+        #[serde(default)]
+        descriptor_sigs_hex: String,
     },
     /// β4 Thread B: apply `ecall_govern_trusted_mrenclaves` locally — admit or
     /// veto a measurement on the allowlist. Same reason as the others ride the
@@ -1102,6 +1116,13 @@ pub enum BootstrapMessage {
         attesting_signers: String,
         attesting_signer_count: u32,
         attesting_quorum: u32,
+        /// The governance descriptor of `authority_epoch` (op, member hex, signatures hex).
+        #[serde(default)]
+        desc_op: u8,
+        #[serde(default)]
+        desc_member: String,
+        #[serde(default)]
+        descriptor_sigs: String,
         // --- ECDH-sealed bootstrap-bundle envelope ---
         ceremony_nonce: String,
         iv: String,
@@ -1983,6 +2004,9 @@ impl P2PNode {
                 quorum_bundle_hex,
                 attesting_signers,
                 attesting_quorum,
+                desc_op,
+                desc_member_hex,
+                descriptor_sigs_hex,
             } => crate::db::CurrentMembershipBundle {
                 escrow_hex: escrow_hex.clone(),
                 authority_epoch: *proposed_epoch,
@@ -1995,6 +2019,9 @@ impl P2PNode {
                 attesting_signer_count: attesting_signers.len() as u32,
                 attesting_quorum: *attesting_quorum,
                 quorum_bundle_hex: quorum_bundle_hex.clone(),
+                desc_op: *desc_op,
+                desc_member_hex: desc_member_hex.clone(),
+                descriptor_sigs_hex: descriptor_sigs_hex.clone(),
             },
             MembershipApplyPayload::Bootstrap {
                 escrow_hex,
@@ -2003,6 +2030,7 @@ impl P2PNode {
                 signers,
                 quorum,
                 quorum_bundle_hex,
+                descriptor_sigs_hex,
             } => {
                 // Genesis is self-authorising: attesting == authority == signers.
                 let packed = pack_membership_signers(signers);
@@ -2018,6 +2046,10 @@ impl P2PNode {
                     attesting_signer_count: signers.len() as u32,
                     attesting_quorum: *quorum,
                     quorum_bundle_hex: quorum_bundle_hex.clone(),
+                    // the founding SET descriptor (epoch 1, all-zero member)
+                    desc_op: crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
+                    desc_member_hex: "00".repeat(32),
+                    descriptor_sigs_hex: descriptor_sigs_hex.clone(),
                 }
             }
             // Confirm / GovernMrenclave carry no membership tuple to retain.
@@ -3797,6 +3829,9 @@ impl P2PNode {
                 new_signers,
                 new_quorum,
                 quorum_bundle_hex,
+                desc_op,
+                desc_member_hex,
+                descriptor_sigs_hex,
                 // attesting_* is a retention convenience persisted at the call
                 // site (persist_retention_if_membership); the seal ecall re-uses
                 // this node's own sealed set as attesting, so it's unused here.
@@ -3856,11 +3891,12 @@ impl P2PNode {
                     prev,
                     signers,
                     *new_quorum,
-                    // APPLY/seal arm: verifies the collected bundle, not a descriptor — the
-                    // descriptor gates CONSENT, upstream. No-descriptor shape here.
-                    crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
-                    [0u8; 32],
-                    Vec::new(),
+                    // the transition's governance descriptor: the enclave checks it on the seal
+                    // too (a quorum of members alone cannot rotate custody); a malformed member is
+                    // all-zero, which the enclave refuses for ADD
+                    *desc_op,
+                    decode_32(desc_member_hex).unwrap_or([0u8; 32]),
+                    hex::decode(descriptor_sigs_hex).unwrap_or_default(),
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -3882,6 +3918,7 @@ impl P2PNode {
                 signers,
                 quorum,
                 quorum_bundle_hex,
+                descriptor_sigs_hex,
             } => {
                 let escrow = match decode_20(escrow_hex) {
                     Some(a) => a,
@@ -3938,10 +3975,10 @@ impl P2PNode {
                     prev,
                     entries,
                     *quorum,
-                    // APPLY/bootstrap arm: no consent descriptor here.
+                    // the founding SET descriptor travels to the enclave, which verifies it
                     crate::membership_coordinator::MEMBERSHIP_DESC_OP_SET,
                     [0u8; 32],
-                    Vec::new(),
+                    hex::decode(descriptor_sigs_hex).unwrap_or_default(),
                 ) {
                     Ok(s) => s,
                     Err(e) => {
@@ -7642,6 +7679,9 @@ mod tests {
                     weight: 1,
                 }],
                 attesting_quorum: 1,
+                desc_op: 1,
+                desc_member_hex: "cc".repeat(32),
+                descriptor_sigs_hex: "dd".repeat(64),
             },
         };
         let wire = serde_json::to_string(&msg).expect("serialize");
@@ -7663,8 +7703,15 @@ mod tests {
                         quorum_bundle_hex,
                         attesting_signers,
                         attesting_quorum,
+                        desc_op,
+                        desc_member_hex,
+                        descriptor_sigs_hex,
                         ..
                     } => {
+                        // the governance descriptor of the transition round-trips too
+                        assert_eq!(desc_op, 1);
+                        assert_eq!(desc_member_hex, "cc".repeat(32));
+                        assert_eq!(descriptor_sigs_hex, "dd".repeat(64));
                         assert_eq!(proposed_epoch, 7);
                         assert_eq!(new_quorum, 1);
                         assert_eq!(quorum_bundle_hex, "deadbeef");

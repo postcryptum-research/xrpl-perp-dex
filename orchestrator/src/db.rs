@@ -42,6 +42,11 @@ pub struct CurrentMembershipBundle {
     pub attesting_signer_count: u32,
     pub attesting_quorum: u32,
     pub quorum_bundle_hex: String,
+    /// The governance descriptor of `authority_epoch`: op (1 ADD, 2 REMOVE, 3 SET), the member (hex,
+    /// all-zero for REMOVE/SET) and the signatures (hex). A newcomer's enclave needs it to seal.
+    pub desc_op: u8,
+    pub desc_member_hex: String,
+    pub descriptor_sigs_hex: String,
 }
 
 impl Db {
@@ -489,8 +494,8 @@ impl Db {
              (id, escrow_hex, authority_epoch, confirmed_epoch, prev_epoch_hash_hex, \
               authority_signers_hex, authority_signer_count, authority_quorum, \
               attesting_signers_hex, attesting_signer_count, attesting_quorum, \
-              quorum_bundle_hex, updated_at) \
-             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW()) \
+              quorum_bundle_hex, desc_op, desc_member_hex, descriptor_sigs_hex, updated_at) \
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW()) \
              ON CONFLICT (id) DO UPDATE SET \
               escrow_hex = EXCLUDED.escrow_hex, \
               authority_epoch = EXCLUDED.authority_epoch, \
@@ -503,6 +508,9 @@ impl Db {
               attesting_signer_count = EXCLUDED.attesting_signer_count, \
               attesting_quorum = EXCLUDED.attesting_quorum, \
               quorum_bundle_hex = EXCLUDED.quorum_bundle_hex, \
+              desc_op = EXCLUDED.desc_op, \
+              desc_member_hex = EXCLUDED.desc_member_hex, \
+              descriptor_sigs_hex = EXCLUDED.descriptor_sigs_hex, \
               updated_at = NOW()",
         )
         .bind(&b.escrow_hex)
@@ -516,6 +524,9 @@ impl Db {
         .bind(b.attesting_signer_count as i32)
         .bind(b.attesting_quorum as i32)
         .bind(&b.quorum_bundle_hex)
+        .bind(i32::from(b.desc_op))
+        .bind(&b.desc_member_hex)
+        .bind(&b.descriptor_sigs_hex)
         .execute(&self.pool)
         .await;
 
@@ -547,12 +558,15 @@ impl Db {
                 i32,
                 i32,
                 String,
+                i32,
+                String,
+                String,
             ),
         >(
             "SELECT escrow_hex, authority_epoch, confirmed_epoch, prev_epoch_hash_hex, \
               authority_signers_hex, authority_signer_count, authority_quorum, \
               attesting_signers_hex, attesting_signer_count, attesting_quorum, \
-              quorum_bundle_hex \
+              quorum_bundle_hex, desc_op, desc_member_hex, descriptor_sigs_hex \
              FROM current_membership_bundle WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -571,6 +585,9 @@ impl Db {
                 attesting_signer_count,
                 attesting_quorum,
                 quorum_bundle_hex,
+                desc_op,
+                desc_member_hex,
+                descriptor_sigs_hex,
             ))) => Some(CurrentMembershipBundle {
                 escrow_hex,
                 authority_epoch: authority_epoch as u64,
@@ -583,6 +600,10 @@ impl Db {
                 attesting_signer_count: attesting_signer_count as u32,
                 attesting_quorum: attesting_quorum as u32,
                 quorum_bundle_hex,
+                // a value outside u8 is no descriptor: 0 makes the newcomer's enclave refuse
+                desc_op: u8::try_from(desc_op).unwrap_or(0),
+                desc_member_hex,
+                descriptor_sigs_hex,
             }),
             Ok(None) => None,
             Err(e) => {

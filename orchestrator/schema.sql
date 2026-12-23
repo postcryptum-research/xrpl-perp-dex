@@ -158,5 +158,8 @@ CREATE TABLE IF NOT EXISTS current_membership_bundle (
     attesting_signer_count INTEGER NOT NULL,
     attesting_quorum INTEGER NOT NULL,
     quorum_bundle_hex TEXT NOT NULL,
+    desc_op INTEGER NOT NULL DEFAULT 0,
+    desc_member_hex VARCHAR(64) NOT NULL DEFAULT '',
+    descriptor_sigs_hex TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
