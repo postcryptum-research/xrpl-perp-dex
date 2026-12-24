@@ -38,6 +38,15 @@ a 32-byte hash) — the same dual form as the `X-XRPL-*` request headers.
 `amount` in the request is the same withdrawal as a decimal XRP string with at most 6 decimals;
 it must equal `amount_drops / 1,000,000` exactly.
 
+## Network fee
+
+The escrow Payment pays an XRPL network fee of at most 0.001 XRP (1000 drops), and the user who
+withdraws pays it. When the withdrawal is accepted, the balance is debited `amount` plus a 0.001 XRP
+fee hold. When it settles, the part of the hold the ledger did not charge comes back. If the payment
+never lands, the whole hold comes back. If it lands as failed, the fee is still charged and the amount
+comes back. So the most a user can withdraw is `xrp_balance − 0.001`: a "max" button should send that
+figure, not the full balance. A request above it is refused before anything happens.
+
 ## Nonce
 
 Per account, strictly sequential: the first withdrawal is `1`, then `2`, and so on. Read the
