@@ -66,7 +66,8 @@ check "β20" "PerpMetaLegacyB20" "PERP_META_B20_LEN"
 check "β21" "PerpMetaLegacyB21" "PERP_META_B21_LEN"
 check "β22" "PerpMetaLegacyB22" "PERP_META_B22_LEN"
 check "β23" "PerpMetaLegacyB23" "PERP_META_B23_LEN"
-check "β24" "PerpMeta"    "PERP_META_B24_LEN"
+check "β24" "PerpMetaLegacyB24" "PERP_META_B24_LEN"
+check "β25" "PerpMeta"    "PERP_META_B25_LEN"
 
 # The incremental sealed-state store: s<shard>_perp_manifest.sealed carries PerpMeta inline and
 # is the meta carrier once the legacy meta is gone. Its plaintext length is frozen by a
