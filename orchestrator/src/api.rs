@@ -134,6 +134,8 @@ pub struct AppState {
     /// 10d-1c: set once the log runs on this node; then the order routes take owner-signed orders to
     /// the producer and the legacy trading routes are unreachable (crate::log_api).
     pub log_api: crate::log_api::LogApiCell,
+    /// The enclave's bounded mark (clamped or not, the unbounded median), for the market data.
+    pub mark_clamp: Arc<crate::mark_clamp::MarkClampState>,
     /// The enclave-backed subsystems this node is configured to run, and whether each is running.
     pub subsystems: Arc<crate::subsystems::Subsystems>,
 }
@@ -1736,6 +1738,7 @@ async fn get_markets(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "taker_fee": "0.00050000",
             "funding_interval_hours": 8,
             "status": "active",
+            "mark_bound": state.mark_clamp.to_json(),
         }]
     }))
     .into_response()
