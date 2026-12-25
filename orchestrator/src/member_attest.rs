@@ -19,7 +19,10 @@
 //!
 //! H re-announces every [`ANNOUNCE_INTERVAL`] (well inside the enclave's
 //! one-hour record lifetime) and as soon as a new mesh connection appears, so a
-//! node that just joined is attested by the others and attests them.
+//! node that just joined is attested by the others and attests them. The same
+//! gate applies when a node joins an existing set: the join brain imports the
+//! set only once its enclave holds a record for every other member
+//! (`bootstrap_join`).
 //!
 //! The `(shard_id, group_id)` a quote binds and the `now_ts` passed to the
 //! enclave are chosen in one place each ([`quote_context`], [`now_ts`]).
@@ -87,7 +90,10 @@ pub fn quote_context(groups: &[(u32, String)]) -> (u32, String) {
     }
 }
 
-/// The `now_ts` handed to the enclave's member-attestation routes.
+/// The `now_ts` handed to the enclave's member-attestation routes. It bounds only how
+/// long an unanswered challenge stays open on the host side; an enclave that ages its
+/// records on its own attested ledger clock ignores it for that purpose. The one place
+/// to change if the routes stop taking it.
 pub fn now_ts() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -337,6 +337,13 @@ async fn newcomer_handle_deliver(
     }
     let authority = unpack_membership_signers(authority_signers_packed);
     let attesting = unpack_membership_signers(attesting_signers_packed);
+    // The enclave imports a set only if every member other than this node is an attested member
+    // in it (a live member-id attestation, gathered over the mesh by `member_attest`). Check first,
+    // so a join that would be refused waits for the attestations instead, with a clear reason.
+    if let Err(e) = precheck_join_members(brain, escrow_hex, &authority).await {
+        warn!("join-brain: not importing yet — {e:#}");
+        return false;
+    }
     let import = BootstrapImportInput {
         sender_pk_hex: &envelope.sender_pk,
         shard_id: brain.shard_id,
@@ -379,6 +386,51 @@ async fn newcomer_handle_deliver(
             false
         }
     }
+}
+
+/// The members of `authority` a newcomer must hold attestations for: every one but itself.
+pub fn join_members_to_attest(
+    authority: &[MembershipSignerWire],
+    my_account_id_hex: &str,
+) -> Vec<[u8; 20]> {
+    let ids: Vec<[u8; 20]> = authority
+        .iter()
+        .filter_map(|s| {
+            let b = hex::decode(s.account_id_hex.trim_start_matches("0x")).ok()?;
+            <[u8; 20]>::try_from(b.as_slice()).ok()
+        })
+        .collect();
+    let own = hex::decode(my_account_id_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok());
+    crate::member_attest::newcomers(&ids, &[], own.as_ref())
+}
+
+async fn precheck_join_members(
+    brain: &JoinBrain,
+    escrow_hex: &str,
+    authority: &[MembershipSignerWire],
+) -> anyhow::Result<()> {
+    let escrow: [u8; 20] = hex::decode(escrow_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| anyhow::anyhow!("escrow {escrow_hex} is not a 20-byte hex AccountID"))?;
+    let members = join_members_to_attest(authority, &brain.my_account_id_hex);
+    if members.is_empty() {
+        return Ok(());
+    }
+    let enclave = crate::pool_path_a_client::PoolPathAClient::new(&format!(
+        "{}/v1",
+        brain.enclave_admin_base.trim_end_matches('/')
+    ))?;
+    crate::member_attest::precheck_newcomers(
+        &enclave,
+        &escrow,
+        &members,
+        crate::member_attest::now_ts(),
+        crate::membership_projection::account_id_to_r_address,
+    )
+    .await
 }
 
 /// Publish a `Request` announcing this newcomer wants to join.
@@ -596,6 +648,30 @@ pub async fn run_join_brain(brain: JoinBrain, mut inbound_rx: mpsc::Receiver<Boo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_joiner_attests_every_member_but_itself() {
+        let w = |b: u8| MembershipSignerWire {
+            account_id_hex: hex::encode([b; 20]),
+            weight: 1,
+        };
+        let set = vec![w(1), w(2), w(3)];
+        assert_eq!(
+            super::join_members_to_attest(&set, &hex::encode([2u8; 20])),
+            vec![[1u8; 20], [3u8; 20]]
+        );
+        assert_eq!(
+            super::join_members_to_attest(&set, "not-hex"),
+            vec![[1u8; 20], [2u8; 20], [3u8; 20]],
+            "an unknown own account excludes nobody"
+        );
+        let bad = vec![MembershipSignerWire {
+            account_id_hex: "zz".into(),
+            weight: 1,
+        }];
+        assert!(super::join_members_to_attest(&bad, "").is_empty());
+    }
+
     use super::*;
 
     #[test]
