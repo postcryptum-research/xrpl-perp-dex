@@ -116,6 +116,12 @@ pub mod rc {
     pub const WITNESS_SELF: i64 = -264;
     /// Cosign: the head batch is no longer live on this node's clock; it is never cosigned.
     pub const COSIGN_STALE: i64 = -262;
+    /// The head was loaded from state saved before the mark bound existed: it carries no pin, so this
+    /// node builds and applies nothing until its pin is seeded from the head batch (`seed_pin`).
+    /// Transient: seeding clears it.
+    pub const PIN_UNSEEDED: i64 = -269;
+    /// Seeding refused: already seeded, a genesis head, or bytes that are not the head batch.
+    pub const PIN_SEED_BAD: i64 = -270;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -155,9 +161,13 @@ impl LogOutcome {
         match code {
             rc::OK => LogOutcome::Ok,
             rc::ALREADY_APPLIED => LogOutcome::AlreadyApplied,
-            rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG | rc::HORIZON => {
-                LogOutcome::Transient(code)
-            }
+            rc::GAP
+            | rc::NOT_YET
+            | rc::STALE
+            | rc::BAD_BLOB
+            | rc::BAD_SIG
+            | rc::HORIZON
+            | rc::PIN_UNSEEDED => LogOutcome::Transient(code),
             rc::DIVERGED
             | rc::FENCED
             | rc::PROLOGUE_FAILED
@@ -203,6 +213,19 @@ impl std::fmt::Display for LogError {
 }
 
 impl std::error::Error for LogError {}
+
+/// A 200 answer to `seed_pin`: success, or the server's fallback for an unknown route
+/// (`{"status":"error","message":"Not found"}`), which means the enclave predates the route.
+pub fn seed_pin_answer(v: Value) -> Result<bool, LogError> {
+    match v.get("status").and_then(Value::as_str) {
+        Some("success") => Ok(true),
+        Some("error") if v.get("message").and_then(Value::as_str) == Some("Not found") => Ok(false),
+        _ => Err(LogError::Http {
+            status: 200,
+            body: v.to_string(),
+        }),
+    }
+}
 
 /// Classify a non-200 answer. 409/500 carrying an integer `ret` are the enclave's; anything else is HTTP.
 pub fn classify_failure(status: u16, body: &str) -> LogError {
@@ -683,6 +706,27 @@ impl LogClient {
                     last_order_id: page.last_order_id,
                 });
             }
+        }
+    }
+
+    /// Whether the log head carries a mark pin (`/perp/price/status` `log_pin_set`). `None` when the
+    /// enclave does not report it (a build without the mark bound).
+    pub async fn pin_set(&self) -> Result<Option<bool>, LogError> {
+        let v = self.get("/perp/price/status").await?;
+        Ok(v.get("log_pin_set").and_then(Value::as_bool))
+    }
+
+    /// Seed the head's mark pin from the head batch's bytes. `Ok(false)` when the enclave has no such
+    /// route (a build without the mark bound: nothing to seed). The enclave checks the bytes itself:
+    /// they must hash to its head chain hash.
+    pub async fn seed_pin(&self, batch: &[u8]) -> Result<bool, LogError> {
+        match self
+            .post("/perp/log/seed_pin", json!({ "batch": hex::encode(batch) }))
+            .await
+        {
+            Ok(v) => seed_pin_answer(v),
+            Err(LogError::Http { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 

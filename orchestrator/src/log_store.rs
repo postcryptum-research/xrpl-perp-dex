@@ -530,6 +530,12 @@ impl LogStore {
         Ok(aside)
     }
 
+    /// The raw record file at `seq` in `dir`, read without opening the store (no cleanup, no listing),
+    /// so a reader beside the store's owner touches nothing. `None` when there is no such file.
+    pub fn read_record_file(dir: &Path, seq: u64) -> Result<Option<Vec<u8>>> {
+        Self::read_bounded(&dir.join(format!("{seq:020}.{REC_EXT}")), MAX_REC_FILE)
+    }
+
     pub fn get(&self, seq: u64) -> Result<Option<LogRecord>> {
         let Some(bytes) = Self::read_bounded(&self.path(seq, REC_EXT), MAX_REC_FILE)? else {
             return Ok(None);

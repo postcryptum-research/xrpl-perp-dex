@@ -38,6 +38,7 @@ mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the encl
 mod log_propose; // #225 G5: E8/E9 set-change proposals: framing, the held book, batch placement
 mod log_quiesce; // upgrade tooling: pause this node's batch producer (operator-only, reversible, not persisted)
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
+mod log_seed_pin; // the log head's mark pin: seeded from the head batch after a load from older state
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
@@ -46,6 +47,7 @@ mod log_view; // C1: member view reports compared after each seq; odd member, sp
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
 mod log_withdraw; // E5/E6: withdrawals in replicated-log mode (reserve, payout, settle pool)
 mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
+mod mark_clamp; // the enclave's bounded mark: read for the market data, warned on when it lags
 mod member_attest; // signer-set member attestation: announce / challenge / response over the mesh
 mod membership_admin;
 mod membership_apply;
@@ -1241,6 +1243,15 @@ struct RunArgs {
     /// (9088 <-> 9089) of --enclave-url. Loopback only.
     #[arg(long)]
     log_staged_enclave_url: Option<String>,
+
+    /// Seconds between reads of the enclave's bounded mark (price status).
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+    mark_clamp_poll_secs: u64,
+
+    /// Warn when the mark has been held back by its per-second bound for this many consecutive
+    /// reads (repeated every as many reads while it lasts).
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
+    mark_clamp_alert_polls: u32,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -2847,6 +2858,16 @@ async fn main() -> Result<()> {
             None
         };
 
+    // The bounded mark: polled from the enclave's price status for the market data, with a warning
+    // when the mark stays held back by its per-second bound.
+    let mark_clamp = Arc::new(mark_clamp::MarkClampState::default());
+    tokio::spawn(mark_clamp::run_monitor(
+        PerpClient::new(&cli.enclave_url)?,
+        mark_clamp.clone(),
+        Duration::from_secs(cli.mark_clamp_poll_secs),
+        cli.mark_clamp_alert_polls,
+    ));
+
     let app_state = Arc::new(AppState {
         subsystems: subsystems.clone(),
         engine,
@@ -2876,6 +2897,7 @@ async fn main() -> Result<()> {
         maintenance_mode: maintenance_mode.clone(),
         log_health: log_health.clone(),
         log_api: log_api_cell.clone(),
+        mark_clamp: mark_clamp.clone(),
     });
 
     // Start API server
@@ -4146,6 +4168,32 @@ async fn main() -> Result<()> {
                     .is_err()
                 {
                     anyhow::bail!("the log API was already set up");
+                }
+                // The head's mark pin: a head loaded from state saved before the mark bound needs
+                // its pin seeded from the head batch before this node can lead or apply.
+                {
+                    let seed_client = log_client::LogClient::new(&cli.enclave_url)?;
+                    let seed_src = log_seed_pin::StoreAndPeers {
+                        store_dir: dir.clone(),
+                        net: log_node::NetAdapter {
+                            tx: out_tx.clone(),
+                            fetch_timeout: Duration::from_secs(15),
+                        },
+                    };
+                    let seed_peers: Vec<_> = members
+                        .iter()
+                        .copied()
+                        .filter(|p| *p != p2p_node.peer_id)
+                        .collect();
+                    tokio::spawn(async move {
+                        log_seed_pin::run(
+                            &seed_client,
+                            &seed_src,
+                            seed_peers,
+                            Duration::from_secs(15),
+                        )
+                        .await;
+                    });
                 }
                 tokio::spawn(log_node::run_election(
                     election_task,
