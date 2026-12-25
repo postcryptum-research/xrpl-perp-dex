@@ -143,18 +143,21 @@ pub mod limits {
     /// plaintext grew again.
     /// B24 (the escrow posture in PerpMeta, +24) grew it again: 15008 -> 15032. B25 (the
     /// network-fee counter, +8 in PerpMeta, the log snapshot carrying it too) grew it to 15040.
-    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 15040;
-    /// The manifest v1 plaintext of the build before that (PerpMeta B24): the live length before
-    /// the fee counter. An enclave on that build saved it, and the current enclave loads it (the
-    /// meta inside classifies as B24). Classified as the same meta carrier, so a Path-A pre-flight
-    /// on an OLD node of that build still recognises its manifest.
-    pub const PERP_MANIFEST_V1_PREV_PLAIN_LEN: u64 = 15032;
+    /// Log snapshot v8 (the last pinned mark price and its ledger time, +26) grew it to 15066.
+    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 15066;
+    /// The manifest v1 plaintext of the build before that (log snapshot v7, PerpMeta B25). An
+    /// enclave on that build saved it, and the current enclave loads it. Classified as the same
+    /// meta carrier, so a Path-A pre-flight on an OLD node of that build still recognises its
+    /// manifest.
+    pub const PERP_MANIFEST_V1_PREV_PLAIN_LEN: u64 = 15040;
+    /// PerpMeta B24 (before the network-fee counter). Kept for the same reason.
+    pub const PERP_MANIFEST_V1_PREV2_PLAIN_LEN: u64 = 15032;
     /// PerpMeta B23, refusal record v7 (before the escrow posture). Kept for the same reason.
-    pub const PERP_MANIFEST_V1_PREV2_PLAIN_LEN: u64 = 15008;
+    pub const PERP_MANIFEST_V1_PREV3_PLAIN_LEN: u64 = 15008;
     /// Refusal record v6 (before each entry's term). Kept for the same reason.
-    pub const PERP_MANIFEST_V1_PREV3_PLAIN_LEN: u64 = 14944;
+    pub const PERP_MANIFEST_V1_PREV4_PLAIN_LEN: u64 = 14944;
     /// The manifest v1 plaintext before the refusal record was added. Kept for the same reason.
-    pub const PERP_MANIFEST_V1_PREV4_PLAIN_LEN: u64 = 14356;
+    pub const PERP_MANIFEST_V1_PREV5_PLAIN_LEN: u64 = 14356;
 }
 
 /// One limit check with the numbers behind the verdict.
@@ -458,7 +461,8 @@ fn classify_manifest(payload_len: Option<u64>) -> MetaSchema {
             | limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN
             | limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN
             | limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN
-            | limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN,
+            | limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN
+            | limits::PERP_MANIFEST_V1_PREV5_PLAIN_LEN,
         ) => MetaSchema::ManifestV1,
         _ => MetaSchema::Unknown,
     }
@@ -668,7 +672,7 @@ pub fn render(report: &CapacityReport) -> String {
                 MetaSchema::LegacyB23 => "β23 (248B) → upgrades to β24 (272B): zero-fills the escrow posture; the node co-signs no withdrawal until it proves a fresh one",
                 MetaSchema::LegacyB24 => "β24 (272B) → upgrades to β25 (280B): zero-fills the network-fee counter; needs no withdrawal in flight",
                 MetaSchema::AlreadyB25 => "β25 (280B) → already current schema (no-op)",
-                MetaSchema::ManifestV1 => "incremental-store manifest v1 (15040B, or 15032B / 15008B / 14944B / 14356B from earlier builds) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
+                MetaSchema::ManifestV1 => "incremental-store manifest v1 (15066B, or 15040B / 15032B / 15008B / 14944B / 14356B from earlier builds) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
                 MetaSchema::Unknown => {
                     "UNKNOWN size → NON-migratable — current load HARD-FAILS (STOP)"
                 }
@@ -893,14 +897,16 @@ mod tests {
         assert_eq!(limits::PERP_META_B23_LEN, 248);
         assert_eq!(limits::PERP_META_B24_LEN, 272);
         assert_eq!(limits::PERP_META_B25_LEN, 280);
-        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 15040);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15032);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 15008);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 14944);
-        assert_eq!(limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN, 14356);
+        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 15066);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15040);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 15032);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 15008);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN, 14944);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV5_PLAIN_LEN, 14356);
         // The manifest lengths only grow (strictly increasing). They are NOT 8-aligned: the
         // manifest is a packed record (14356 % 8 == 4), so alignment is not checked here.
         let man = [
+            limits::PERP_MANIFEST_V1_PREV5_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN,
             limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN,
@@ -1380,13 +1386,14 @@ mod tests {
 
     #[test]
     fn a_manifest_saved_by_an_earlier_build_is_the_meta_carrier_too() {
-        // 15032: meta B24 (the escrow posture, merged, never deployed). 15008: meta B23, the build
-        // the live cluster runs. 14944: refusal record v6. 14356: before the record.
+        // 15040: log snapshot v7, meta B25. 15032: meta B24. 15008: meta B23. 14944: refusal
+        // record v6. 14356: before the record.
         for (len, want) in [
-            (limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15032),
-            (limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 15008),
-            (limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 14944),
-            (limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN, 14356),
+            (limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 15040),
+            (limits::PERP_MANIFEST_V1_PREV2_PLAIN_LEN, 15032),
+            (limits::PERP_MANIFEST_V1_PREV3_PLAIN_LEN, 15008),
+            (limits::PERP_MANIFEST_V1_PREV4_PLAIN_LEN, 14944),
+            (limits::PERP_MANIFEST_V1_PREV5_PLAIN_LEN, 14356),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let d = tmp.path();
