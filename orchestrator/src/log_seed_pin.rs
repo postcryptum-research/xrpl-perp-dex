@@ -156,7 +156,7 @@ pub async fn run(
                     seq,
                     code, "log mark pin: the enclave refused the seed; this node cannot lead or apply"
                 ),
-                SeedOutcome::Unreadable(e) => warn!(error = %e, "log mark pin: enclave unreadable"),
+                SeedOutcome::Unreadable(why) => warn!(reason = why.as_str(), "log mark pin: enclave unreadable"),
             }
         }
         last = Some(o);
