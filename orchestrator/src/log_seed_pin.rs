@@ -49,7 +49,7 @@ pub trait BatchSource: Send + Sync {
     /// The batch at `seq` from this node's own log store.
     async fn local(&self, seq: u64) -> Option<Vec<u8>>;
     /// The batch at `seq` from a member's store.
-    async fn from_peer(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>>;
+    async fn peer_copy(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>>;
 }
 
 /// What one check came to.
@@ -101,7 +101,7 @@ pub async fn seed_once(
     }
     if found.is_none() {
         for p in peers {
-            if let Some(b) = batches.from_peer(head.seq, *p).await {
+            if let Some(b) = batches.peer_copy(head.seq, *p).await {
                 if is_head_batch(&b, &head.chain_hash) {
                     found = Some((b, true));
                     break;
@@ -182,7 +182,7 @@ impl BatchSource for StoreAndPeers {
         let bytes = crate::log_store::LogStore::read_record_file(&self.store_dir, seq).ok()??;
         batch_of_record(&bytes, seq)
     }
-    async fn from_peer(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>> {
+    async fn peer_copy(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>> {
         use crate::log_follower::Net;
         let bytes = self
             .net
@@ -264,7 +264,7 @@ mod tests {
         async fn local(&self, seq: u64) -> Option<Vec<u8>> {
             self.local.get(&seq).cloned()
         }
-        async fn from_peer(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>> {
+        async fn peer_copy(&self, seq: u64, peer: PeerId) -> Option<Vec<u8>> {
             self.peers.get(&peer).and_then(|m| m.get(&seq)).cloned()
         }
     }
