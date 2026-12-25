@@ -245,7 +245,8 @@ value of `--log-propose-listen`, a unix socket at mode 0600: operator-only; a TC
    The propose step collects the members' quorum and the reproducible-build proof (≥2 distinct
    operators) over the p2p relay, so it runs on a member with `--signers-config`. It is refused if
    the allowlist head moved since the build step (re-build, re-sign). The check passes when all 3
-   report the same allowlist epoch and digest.
+   report the same allowlist epoch and digest. Before the propose step, every member's operator
+   approves the governance and repro content on its own node (§5.5.1).
 2a. **Before the E9 on a freshly founded log cluster: restart each OLD enclave, ONE AT A TIME,
    while quiesced.** A fresh log genesis does not install the allowlist authority in the enclave,
    so every E9 is refused -64 (`the enclave refused a set-change proposal; dropped code=-64
@@ -291,7 +292,7 @@ value of `--log-propose-listen`, a unix socket at mode 0600: operator-only; a TC
    copy only; nothing is sent to the other members), then re-submit it if it is still wanted. Also confirm no withdrawal is mid-payout
    (an E5 reserved whose Payment is not yet submitted): the co-sign mesh does not span OLD and NEW.
 6. **Parallel export/import at the cut:** run the §3 ceremony on all 3 nodes together (the
-   delegation needs unretired OLD co-signers). Nothing produces in between: the cut is the one the
+   delegation needs unretired OLD co-signers, and each operator approves the peers' delegations: §5.5.1). Nothing produces in between: the cut is the one the
    preflight printed. Add the cut to the `migrate-state` body, the dry run (step 5a) included:
    `"expected_log_seq": <seq>, "expected_log_chain_hash_hex": "<chain_hash>"` (both from the
    preflight's PASS line). The orchestrator reads OLD's log head before anything else and again
@@ -353,6 +354,52 @@ frozen enclaves AT ONCE: they can apply N live, and so sign it, only within 60 s
 bound, on that member's attested XRPL clock) of N's batch time. After that N can no longer be
 certified by anyone, the leader waits for N's certificate, and the restarted members stay amnesic
 (their rejoin target is N); the cluster does not recover by itself. Stop and escalate; do not run `log-genesis`.
+
+### 5.5.1 Operator approval of peers' signing requests
+
+A node signs a peer's **delegation** (§3), **governance** (the E9 quorum of step 2) or
+**reproducible-build** (repro) request only when ITS OWN operator has approved that exact content.
+These requests are also accepted only from the peers listed in `--member-peers`; a node started
+without `--member-peers` drops them. Approvals are given on the log admin listener
+(`--log-propose-listen`); a node without it cannot approve, so such requests are held unsigned until
+they expire. Approvals and held requests live in the orchestrator process only (a restart clears
+them). Requests the node starts itself (through its own admin routes) need no approval.
+
+What an approval covers (every hex value is exactly 64 hex digits, no `0x`):
+
+| kind | content |
+|---|---|
+| `delegation` | `--mrenclave-new`, `--ceremony-nonce` |
+| `governance` | `--op add\|remove`, `--mrenclave`, `--proposed-epoch`, `--prev-allowlist-hash` |
+| `repro` | `--mrenclave` |
+
+```
+# held requests (kind, content, request_id, age) and live approvals
+perp-dex-orchestrator signing-pending --admin <SOCK>
+# approve one content for --ttl-secs (1..=86400)
+perp-dex-orchestrator signing-approve --admin <SOCK> --kind governance --op add \
+    --mrenclave <NEW_MRENCLAVE> --proposed-epoch <E> --prev-allowlist-hash <H> --ttl-secs 3600
+perp-dex-orchestrator signing-approve --admin <SOCK> --kind repro --mrenclave <NEW_MRENCLAVE> \
+    --ttl-secs 3600
+perp-dex-orchestrator signing-approve --admin <SOCK> --kind delegation \
+    --mrenclave-new <NEW_MRENCLAVE> --ceremony-nonce <NONCE> --ttl-secs 600
+```
+
+(HTTP on the same socket: `POST /v1/admin/signing-approvals` with
+`{"kind": ..., <the fields above in snake_case>, "ttl_secs": N}`, and
+`GET /v1/admin/signing-approvals/pending`.)
+
+* **Before the request (pre-approval):** the request is signed as soon as it arrives. Step 2 works
+  this way: every member's operator approves the `governance` content printed by
+  `log-allowlist-build` and the `repro` content (the NEW MRENCLAVE) BEFORE `log-allowlist-propose`
+  runs.
+* **After the request:** the request is held (at most 64, each for at most 15 minutes) and listed by
+  `signing-pending`; approving its content signs and answers it then. The delegation's ceremony
+  nonce is new for every ceremony attempt and the requester waits for its quorum 30 s by default
+  (`"delegation_timeout_secs"` in the `migrate-state` body sets a longer wait), so in step 6 each
+  operator approves the peers' delegations from `signing-pending` while their ceremonies wait.
+  A requester that timed out retries with a new nonce, which needs its own approval.
+* One approval covers every request with that content during its lifetime.
 
 ---
 

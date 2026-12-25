@@ -80,6 +80,7 @@ mod session_key_revoke; // rotate a leaked session key out of existence, with a 
 pub mod shard_router;
 mod sign_descriptor; // decision (b): operator signs a membership transition descriptor digest
 mod signerlist_update;
+mod signing_approvals; // local operator approval of peers' delegation / governance / repro signing requests
 mod singleton;
 mod spv_proof; // AC-BASE-2″ P2-d — XRPL SPV proof builder/fetcher
 #[cfg(test)]
@@ -978,6 +979,48 @@ enum Command {
         admin: String,
     },
 
+    /// Approve, on THIS node, the exact content of a peer's delegation / governance / repro signing
+    /// request for --ttl-secs (1..=86400). Such requests are signed only under a live approval from this
+    /// node's operator; given before the request arrives it is signed on arrival, given after it the
+    /// held request is signed then. Talks to this node's log admin listener (--log-propose-listen).
+    SigningApprove {
+        /// The log admin listener: the socket path given to --log-propose-listen.
+        #[arg(long)]
+        admin: String,
+        /// delegation | governance | repro
+        #[arg(long)]
+        kind: String,
+        /// delegation: the new MRENCLAVE (64 hex digits)
+        #[arg(long)]
+        mrenclave_new: Option<String>,
+        /// delegation: the ceremony nonce (64 hex digits)
+        #[arg(long)]
+        ceremony_nonce: Option<String>,
+        /// governance: add | remove
+        #[arg(long)]
+        op: Option<String>,
+        /// governance, repro: the MRENCLAVE (64 hex digits)
+        #[arg(long)]
+        mrenclave: Option<String>,
+        /// governance: the proposed allowlist epoch
+        #[arg(long)]
+        proposed_epoch: Option<u64>,
+        /// governance: the current allowlist head hash (64 hex digits)
+        #[arg(long)]
+        prev_allowlist_hash: Option<String>,
+        /// How long the approval stays live, in seconds (1..=86400)
+        #[arg(long)]
+        ttl_secs: u64,
+    },
+
+    /// List the peers' delegation / governance / repro signing requests held on THIS node for
+    /// operator approval, and the live approvals. Talks to this node's log admin listener.
+    SigningPending {
+        /// The log admin listener: the socket path given to --log-propose-listen.
+        #[arg(long)]
+        admin: String,
+    },
+
     /// Log-mode upgrade tooling: drop held E8/E9 set-change proposals from THIS node's book only
     /// (nothing is sent to the other members). Without --blob-sha256 every held one is dropped.
     LogProposalsDrop {
@@ -1167,6 +1210,9 @@ struct RunArgs {
 
     /// #225 G5: the admin listener (a unix socket path; a TCP port is refused) for set-change proposals
     /// (`POST /v1/admin/log/propose`, E8 membership epoch / E9 MRENCLAVE allowlist) in log mode.
+    /// The same listener takes the operator's approvals of peers' delegation / governance / repro
+    /// signing requests (`signing-approve`, `signing-pending`). Without it no approval can be given,
+    /// so those requests are held unsigned until they expire.
     #[arg(long)]
     log_propose_listen: Option<String>,
 
@@ -2400,6 +2446,32 @@ async fn main() -> Result<()> {
         }
         Some(Command::LogResume { admin }) => {
             return log_quiesce::cli(&admin, log_quiesce::Op::Resume).await;
+        }
+        Some(Command::SigningApprove {
+            admin,
+            kind,
+            mrenclave_new,
+            ceremony_nonce,
+            op,
+            mrenclave,
+            proposed_epoch,
+            prev_allowlist_hash,
+            ttl_secs,
+        }) => {
+            let r = signing_approvals::ApproveReq {
+                kind,
+                mrenclave_new,
+                ceremony_nonce,
+                op,
+                mrenclave,
+                proposed_epoch,
+                prev_allowlist_hash,
+                ttl_secs,
+            };
+            return signing_approvals::cli_approve(&admin, &r).await;
+        }
+        Some(Command::SigningPending { admin }) => {
+            return signing_approvals::cli_pending(&admin).await;
         }
         Some(Command::LogProposalsDrop { admin, blob_sha256 }) => {
             return log_propose::cli_drop(&admin, blob_sha256.as_deref()).await;
@@ -3829,6 +3901,10 @@ async fn main() -> Result<()> {
         None => Vec::new(),
     };
     p2p_node.set_member_peers(members.clone());
+    // Peers' delegation / governance / repro signing requests are signed only under this node's
+    // operator approval, given on the log admin listener (--log-propose-listen) below.
+    let (approvals_book, approved_signing_rx) = signing_approvals::SigningApprovals::new();
+    p2p_node.set_signing_approvals(approvals_book.clone(), approved_signing_rx);
 
     // #225 E4: in log mode the deposit scanner pools its proofs here and the producing leader carries
     // them into the log; None (legacy mode) keeps the direct deposit ecall.
@@ -4186,7 +4262,8 @@ async fn main() -> Result<()> {
                             slot: owner_dial_slot.clone(),
                         });
                         // This surface carries no credential layer: its CLI callers (log-quiesce,
-                        // log-resume, log-proposals-drop, the allowlist / UNL-dial builders) send
+                        // log-resume, log-proposals-drop, the allowlist / UNL-dial builders,
+                        // signing-approve / signing-pending) send
                         // unsigned requests, and the OS socket permission (0600 in a 0700 dir) is
                         // the control. A loopback TCP port has no such control (any local process,
                         // an SSRF), so it is refused here rather than served unauthenticated.
@@ -4200,7 +4277,8 @@ async fn main() -> Result<()> {
                             .merge(log_quiesce::router(quiesce.clone()))
                             .merge(log_propose::drop_router(drop_tx))
                             .merge(log_allowlist::router(allow))
-                            .merge(log_unl_dials::router(dials));
+                            .merge(log_unl_dials::router(dials))
+                            .merge(signing_approvals::router(approvals_book.clone()));
                         tokio::spawn(async move {
                             if let Err(e) = admin_listen::serve_admin(
                                 "log-propose-listen",

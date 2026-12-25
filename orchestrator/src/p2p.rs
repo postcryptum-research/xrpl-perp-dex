@@ -1382,6 +1382,10 @@ pub struct P2PNode {
     // β4 Thread B — governed MRENCLAVE allowlist collection
     mrenclave_governance_rx: Option<mpsc::Receiver<MrenclaveGovernanceRelay>>,
     pending_mrenclave_governance: HashMap<String, tokio::sync::mpsc::Sender<SigningMessage>>,
+    /// The local operator's approvals for peers' delegation / governance / repro signing requests,
+    /// and where approved held requests arrive for signing. Unset: those requests are not signed.
+    signing_approvals: Option<Arc<crate::signing_approvals::SigningApprovals>>,
+    approved_signing_rx: Option<mpsc::Receiver<crate::signing_approvals::ParkedRequest>>,
     // #131 AC-BASE — one-time custody-baseline collection (mirrors β4 Thread B)
     // #131 AC-BASE-2″ P2-c — SPV custody-baseline collection (mirrors AC-BASE but ships a
     // validator-quorum-attested proof instead of a host figure)
@@ -1716,6 +1720,8 @@ impl P2PNode {
             pending_membership_epoch: HashMap::new(),
             mrenclave_governance_rx: None,
             pending_mrenclave_governance: HashMap::new(),
+            signing_approvals: None,
+            approved_signing_rx: None,
             spv_baseline_rx: None,
             pending_spv_baseline: HashMap::new(),
             spv_baseline_apply_rx: None,
@@ -1889,6 +1895,111 @@ impl P2PNode {
         rx: mpsc::Receiver<MrenclaveGovernanceRelay>,
     ) {
         self.mrenclave_governance_rx = Some(rx);
+    }
+
+    /// The local operator's approvals for peers' delegation / governance / repro signing requests
+    /// (see [`crate::signing_approvals`]), and the receiving end through which approved held requests
+    /// reach the run loop to be signed and published.
+    pub fn set_signing_approvals(
+        &mut self,
+        approvals: Arc<crate::signing_approvals::SigningApprovals>,
+        released: mpsc::Receiver<crate::signing_approvals::ParkedRequest>,
+    ) {
+        self.signing_approvals = Some(approvals);
+        self.approved_signing_rx = Some(released);
+    }
+
+    /// Whether a delegation / governance / repro signing request relayed by `relay` (signed by
+    /// `author`) comes from a member. Without `--member-peers` no peer qualifies for these.
+    fn operator_signing_peer_allowed(&self, relay: &PeerId, author: Option<&PeerId>) -> bool {
+        match self.member_peers {
+            Some(ref allow) => member_allowed(allow, relay, author),
+            None => false,
+        }
+    }
+
+    /// The approval step for a peer's delegation / governance / repro request that passed the
+    /// transport checks: `Some` to sign it now (a live local approval covers its content), `None` when
+    /// it is held for the local operator (or, with no approval book, dropped).
+    fn operator_approval(
+        &self,
+        req: crate::signing_approvals::ParkedRequest,
+    ) -> Option<crate::signing_approvals::ParkedRequest> {
+        use crate::signing_approvals::Admission;
+        let Some(ref approvals) = self.signing_approvals else {
+            warn!(
+                req_id = %req.request_id,
+                kind = req.key.kind(),
+                "signing request from a peer dropped: this node takes no operator approvals"
+            );
+            return None;
+        };
+        match approvals.admit(req.clone()) {
+            Admission::SignNow => Some(req),
+            Admission::Parked => {
+                warn!(
+                    req_id = %req.request_id,
+                    from = %req.from_peer,
+                    content = %req.key.content_json(),
+                    "signing request from a peer awaiting local operator approval \
+                     (signing-pending / signing-approve)"
+                );
+                None
+            }
+            Admission::AlreadyParked => None,
+        }
+    }
+
+    /// Sign an approved delegation / governance / repro request on the local enclave.
+    async fn sign_operator_request(
+        local: &LocalSigner,
+        req: &crate::signing_approvals::ParkedRequest,
+    ) -> SigningMessage {
+        use crate::signing_approvals::ApprovalKey;
+        match req.key {
+            ApprovalKey::Delegation {
+                mrenclave_new,
+                ceremony_nonce,
+            } => {
+                Self::handle_path_a_delegation_request(
+                    local,
+                    &req.request_id,
+                    &mrenclave_new,
+                    &ceremony_nonce,
+                )
+                .await
+            }
+            ApprovalKey::Governance {
+                op,
+                mrenclave,
+                proposed_epoch,
+                prev_allowlist_hash,
+            } => {
+                Self::handle_mrenclave_governance_request(
+                    local,
+                    &req.request_id,
+                    MrenclaveSignKind::Governance,
+                    &mrenclave,
+                    op,
+                    proposed_epoch,
+                    &prev_allowlist_hash,
+                )
+                .await
+            }
+            // The repro route signs the measurement alone; the other fields are not sent.
+            ApprovalKey::Repro { mrenclave } => {
+                Self::handle_mrenclave_governance_request(
+                    local,
+                    &req.request_id,
+                    MrenclaveSignKind::Repro,
+                    &mrenclave,
+                    0,
+                    0,
+                    &[0u8; 32],
+                )
+                .await
+            }
+        }
     }
 
     /// #131 AC-BASE-2″ P2-c: the SPV-baseline collection channel. Wired in main.rs
@@ -4456,6 +4567,7 @@ impl P2PNode {
         let mut path_a_delegation_rx = self.path_a_delegation_rx.take();
         let mut membership_epoch_rx = self.membership_epoch_rx.take();
         let mut mrenclave_governance_rx = self.mrenclave_governance_rx.take();
+        let mut approved_signing_rx = self.approved_signing_rx.take();
         let mut spv_baseline_rx = self.spv_baseline_rx.take();
         let mut spv_baseline_apply_rx = self.spv_baseline_apply_rx.take();
         let mut unl_policy_rx = self.unl_policy_rx.take();
@@ -4734,6 +4846,29 @@ impl P2PNode {
                                 error: Some(format!("P2P publish failed: {e}")),
                             }).await;
                         }
+                    }
+                }
+
+                // A peer's held delegation / governance / repro request the local operator approved.
+                Some(req) = async {
+                    match &mut approved_signing_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<crate::signing_approvals::ParkedRequest>>().await,
+                    }
+                } => {
+                    let Some(local) = self.local_signer.clone() else {
+                        warn!(req_id = %req.request_id, "approved signing request: no local signer — not signed");
+                        continue;
+                    };
+                    info!(
+                        req_id = %req.request_id,
+                        kind = req.key.kind(),
+                        from = %req.from_peer,
+                        "held signing request approved by the local operator — signing locally"
+                    );
+                    let response = Self::sign_operator_request(&local, &req).await;
+                    if let Err(e) = self.publish_signing(&response) {
+                        error!("failed to publish an approved signing response: {:#}", e);
                     }
                 }
 
@@ -5347,16 +5482,17 @@ impl P2PNode {
 
                                 // X-C1: peer allowlist + per-peer rate
                                 // limit + replay guard, mirroring the
-                                // existing XRPL signing path.
-                                if let Some(ref allow) = self.member_peers {
-                                    if !member_allowed(allow, &propagation_source, message.source.as_ref()) {
-                                        warn!(
-                                            req_id = %request_id,
-                                            from = %propagation_source,
-                                            "X-C1: path-a delegation request from peer outside allowlist — dropped"
-                                        );
-                                        continue;
-                                    }
+                                // existing XRPL signing path. Unlike that
+                                // path, no member list means no peer is
+                                // accepted.
+                                if !self.operator_signing_peer_allowed(&propagation_source, message.source.as_ref()) {
+                                    warn!(
+                                        req_id = %request_id,
+                                        from = %propagation_source,
+                                        members_configured = self.member_peers.is_some(),
+                                        "path-a delegation request not from a member peer (--member-peers) — dropped"
+                                    );
+                                    continue;
                                 }
                                 if !self.check_signing_rate(&propagation_source) {
                                     warn!(req_id = %request_id, "X-C1: path-a delegation rate-limited");
@@ -5394,14 +5530,21 @@ impl P2PNode {
                                     req_id = %request_id,
                                     from = %requester_peer_id,
                                     propagation = %propagation_source,
-                                    "path-a delegation request received — signing locally"
+                                    "path-a delegation request received"
                                 );
-                                let response = Self::handle_path_a_delegation_request(
-                                    &local,
-                                    &request_id,
-                                    &mre_bytes,
-                                    &nonce_bytes,
-                                ).await;
+                                let Some(req) = self.operator_approval(crate::signing_approvals::ParkedRequest {
+                                    request_id: request_id.clone(),
+                                    key: crate::signing_approvals::ApprovalKey::Delegation {
+                                        mrenclave_new: mre_bytes,
+                                        ceremony_nonce: nonce_bytes,
+                                    },
+                                    from_peer: propagation_source.to_string(),
+                                    received: Instant::now(),
+                                }) else {
+                                    continue;
+                                };
+                                info!(req_id = %request_id, "path-a delegation approved by the local operator — signing locally");
+                                let response = Self::sign_operator_request(&local, &req).await;
                                 if let Err(e) = self.publish_signing(&response) {
                                     error!("failed to publish path-a delegation response: {:#}", e);
                                 }
@@ -5537,15 +5680,15 @@ impl P2PNode {
                                 let Some(local) = local_opt else {
                                     continue;
                                 };
-                                if let Some(ref allow) = self.member_peers {
-                                    if !member_allowed(allow, &propagation_source, message.source.as_ref()) {
-                                        warn!(
-                                            req_id = %request_id,
-                                            from = %propagation_source,
-                                            "X-C1: β4 mrenclave-gov request from peer outside allowlist — dropped"
-                                        );
-                                        continue;
-                                    }
+                                // No member list means no peer is accepted.
+                                if !self.operator_signing_peer_allowed(&propagation_source, message.source.as_ref()) {
+                                    warn!(
+                                        req_id = %request_id,
+                                        from = %propagation_source,
+                                        members_configured = self.member_peers.is_some(),
+                                        "β4 mrenclave-gov request not from a member peer (--member-peers) — dropped"
+                                    );
+                                    continue;
                                 }
                                 if !self.check_signing_rate(&propagation_source) {
                                     warn!(req_id = %request_id, "X-C1: β4 mrenclave-gov request rate-limited");
@@ -5574,17 +5717,27 @@ impl P2PNode {
                                     from = %requester_peer_id,
                                     propagation = %propagation_source,
                                     ?kind,
-                                    "β4 mrenclave-governance request received — signing locally"
+                                    "β4 mrenclave-governance request received"
                                 );
-                                let response = Self::handle_mrenclave_governance_request(
-                                    &local,
-                                    &request_id,
-                                    kind,
-                                    &mrenclave,
-                                    op,
-                                    proposed_epoch,
-                                    &prev_allowlist_hash,
-                                ).await;
+                                let key = match kind {
+                                    MrenclaveSignKind::Governance => crate::signing_approvals::ApprovalKey::Governance {
+                                        op,
+                                        mrenclave,
+                                        proposed_epoch,
+                                        prev_allowlist_hash,
+                                    },
+                                    MrenclaveSignKind::Repro => crate::signing_approvals::ApprovalKey::Repro { mrenclave },
+                                };
+                                let Some(req) = self.operator_approval(crate::signing_approvals::ParkedRequest {
+                                    request_id: request_id.clone(),
+                                    key,
+                                    from_peer: propagation_source.to_string(),
+                                    received: Instant::now(),
+                                }) else {
+                                    continue;
+                                };
+                                info!(req_id = %request_id, ?kind, "β4 mrenclave-governance request approved by the local operator — signing locally");
+                                let response = Self::sign_operator_request(&local, &req).await;
                                 if let Err(e) = self.publish_signing(&response) {
                                     error!("failed to publish β4 mrenclave-gov response: {:#}", e);
                                 }
@@ -8719,5 +8872,331 @@ mod tests {
         }
         a.task.abort();
         b.task.abort();
+    }
+
+    // ── operator approval of peers' delegation / governance / repro requests ──
+
+    async fn bare_node(kp: Keypair) -> P2PNode {
+        let (batch_tx, _b) = mpsc::channel(1);
+        let (e_tx, _e) = mpsc::channel(1);
+        let addr = format!("/ip4/127.0.0.1/tcp/{}", free_tcp_port());
+        P2PNode::new(
+            &addr,
+            NS_LIVE,
+            kp,
+            batch_tx,
+            e_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn held(
+        id: &str,
+        key: crate::signing_approvals::ApprovalKey,
+    ) -> crate::signing_approvals::ParkedRequest {
+        crate::signing_approvals::ParkedRequest {
+            request_id: id.into(),
+            key,
+            from_peer: "peer".into(),
+            received: Instant::now(),
+        }
+    }
+
+    /// Without `--member-peers` no peer may ask for these signatures; with it, only members.
+    #[tokio::test]
+    async fn operator_signing_requests_need_a_member_list() {
+        let mut node = bare_node(Keypair::generate_ed25519()).await;
+        let member = PeerId::random();
+        let stranger = PeerId::random();
+        assert!(!node.operator_signing_peer_allowed(&member, Some(&member)));
+        assert!(!node.operator_signing_peer_allowed(&stranger, None));
+        node.set_member_peers(Vec::new());
+        assert!(
+            !node.operator_signing_peer_allowed(&member, Some(&member)),
+            "an empty list is no list"
+        );
+        node.set_member_peers(vec![member]);
+        assert!(node.operator_signing_peer_allowed(&member, Some(&member)));
+        assert!(!node.operator_signing_peer_allowed(&stranger, Some(&stranger)));
+        assert!(!node.operator_signing_peer_allowed(&member, Some(&stranger)));
+    }
+
+    /// The approval step: no book → nothing signed; no approval → held; an approval of that exact
+    /// content → signed.
+    #[tokio::test]
+    async fn operator_approval_gates_signing() {
+        use crate::signing_approvals::{ApprovalKey, SigningApprovals};
+        let mut node = bare_node(Keypair::generate_ed25519()).await;
+        let key = ApprovalKey::Governance {
+            op: 1,
+            mrenclave: [7; 32],
+            proposed_epoch: 3,
+            prev_allowlist_hash: [8; 32],
+        };
+        assert!(
+            node.operator_approval(held("r0", key)).is_none(),
+            "no approval book"
+        );
+
+        let (book, _rx) = SigningApprovals::new();
+        node.set_signing_approvals(book.clone(), _rx);
+        assert!(node.operator_approval(held("r1", key)).is_none());
+        assert_eq!(book.pending()["pending"].as_array().unwrap().len(), 1);
+
+        let other = ApprovalKey::Governance {
+            op: 1,
+            mrenclave: [7; 32],
+            proposed_epoch: 4,
+            prev_allowlist_hash: [8; 32],
+        };
+        book.approve(other, Duration::from_secs(60)).unwrap();
+        assert!(
+            node.operator_approval(held("r2", key)).is_none(),
+            "other content"
+        );
+
+        book.approve(key, Duration::from_secs(60)).unwrap();
+        let got = node
+            .operator_approval(held("r3", key))
+            .expect("approved content signs");
+        assert_eq!(got.request_id, "r3");
+    }
+
+    /// End to end on real swarms with a stand-in enclave on the signing node: a member's governance
+    /// request is held (the enclave is never asked) until the local operator approves its content,
+    /// then signed and answered; a pre-approved repro request and delegation are signed on arrival;
+    /// content nobody approved stays held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_signing_requests_wait_for_local_operator_approval() {
+        use crate::signing_approvals::{ApprovalKey, SigningApprovals};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let route = |hits: std::sync::Arc<AtomicUsize>| {
+            post(move |Json(_b): Json<JsonValue>| {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    canned_signature()
+                }
+            })
+        };
+        let app = Router::new()
+            .route("/v1/admin/mrenclaves/sign-governance", route(hits.clone()))
+            .route("/v1/admin/mrenclaves/sign-repro-proof", route(hits.clone()))
+            .route("/v1/pool/sign/patha-delegation", route(hits.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let enclave = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (ka, kb) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let (ida, idb) = (PeerId::from(ka.public()), PeerId::from(kb.public()));
+        let peers_a = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let peers_b = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let addr_a = format!("/ip4/127.0.0.1/tcp/{}", free_tcp_port());
+        let addr_b = format!("/ip4/127.0.0.1/tcp/{}", free_tcp_port());
+        let (bt_a, _bra) = mpsc::channel(16);
+        let (et_a, _era) = mpsc::channel(64);
+        let mut a = P2PNode::new(&addr_a, NS_LIVE, ka, bt_a, et_a, peers_a.clone())
+            .await
+            .unwrap();
+        a.set_member_peers(vec![ida, idb]);
+        let (gov_tx, gov_rx) = mpsc::channel(16);
+        a.set_mrenclave_governance_channel(gov_rx);
+        let (dl_tx, dl_rx) = mpsc::channel(16);
+        a.set_path_a_delegation_channel(dl_rx);
+
+        let (bt_b, _brb) = mpsc::channel(16);
+        let (et_b, _erb) = mpsc::channel(64);
+        let mut b = P2PNode::new(&addr_b, NS_LIVE, kb, bt_b, et_b, peers_b.clone())
+            .await
+            .unwrap();
+        b.set_member_peers(vec![ida, idb]);
+        let mut signer = test_local_signer();
+        signer.enclave_url = enclave;
+        b.set_local_signer(signer);
+        let (book, released) = SigningApprovals::new();
+        b.set_signing_approvals(book.clone(), released);
+        b.dial(&format!("{addr_a}/p2p/{ida}")).unwrap();
+        let ta = tokio::spawn(async move { a.run().await });
+        let tb = tokio::spawn(async move { b.run().await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while (peers_a.load(Ordering::SeqCst) == 0 || peers_b.load(Ordering::SeqCst) == 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(peers_a.load(Ordering::SeqCst) >= 1, "the nodes connect");
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let gov = |kind: MrenclaveSignKind, mrenclave: [u8; 32], epoch: u64| {
+            let (tx, rx) = mpsc::channel(8);
+            let relay = MrenclaveGovernanceRelay {
+                request_id: format!("mrenclave-gov-test-{}", SEQ.fetch_add(1, Ordering::SeqCst)),
+                kind,
+                mrenclave,
+                op: 1,
+                proposed_epoch: epoch,
+                prev_allowlist_hash: [9; 32],
+                responses_tx: tx,
+            };
+            (relay, rx)
+        };
+        // A signed answer on any of these receivers.
+        async fn signed(rxs: &mut [mpsc::Receiver<SigningMessage>]) -> bool {
+            for rx in rxs.iter_mut() {
+                while let Ok(m) = rx.try_recv() {
+                    if let SigningMessage::Response {
+                        der_signature: Some(_),
+                        error: None,
+                        ..
+                    } = m
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // 1. not approved: held, the enclave never asked. Re-sent until the mesh carries one.
+        let m1 = [1u8; 32];
+        let key1 = ApprovalKey::Governance {
+            op: 1,
+            mrenclave: m1,
+            proposed_epoch: 5,
+            prev_allowlist_hash: [9; 32],
+        };
+        let mut rxs = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while book.pending()["pending"].as_array().unwrap().is_empty()
+            && tokio::time::Instant::now() < deadline
+        {
+            let (relay, rx) = gov(MrenclaveSignKind::Governance, m1, 5);
+            gov_tx.send(relay).await.unwrap();
+            rxs.push(rx);
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        assert!(
+            !book.pending()["pending"].as_array().unwrap().is_empty(),
+            "the request reached B and is held"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "nothing signed before approval"
+        );
+        assert!(!signed(&mut rxs).await);
+
+        // 2. approve its content: the held request is signed and answered.
+        let out = book.approve(key1, Duration::from_secs(60)).unwrap();
+        assert!(out.released >= 1, "{out:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut got = false;
+        while !got && tokio::time::Instant::now() < deadline {
+            got = signed(&mut rxs).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            got,
+            "the approved held request is answered with a signature"
+        );
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        assert!(book.pending()["pending"].as_array().unwrap().is_empty());
+
+        // 3. pre-approved repro: signed on arrival, no further step.
+        let m2 = [2u8; 32];
+        book.approve(
+            ApprovalKey::Repro { mrenclave: m2 },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let (relay, rx) = gov(MrenclaveSignKind::Repro, m2, 0);
+        gov_tx.send(relay).await.unwrap();
+        let mut rxs = vec![rx];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut got = false;
+        while !got && tokio::time::Instant::now() < deadline {
+            got = signed(&mut rxs).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(got, "a pre-approved repro request is signed on arrival");
+
+        // 4. pre-approved delegation: signed on arrival.
+        let (mn, nonce) = ([3u8; 32], [4u8; 32]);
+        book.approve(
+            ApprovalKey::Delegation {
+                mrenclave_new: mn,
+                ceremony_nonce: nonce,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        dl_tx
+            .send(PathADelegationRelay {
+                request_id: "pa-delegation-test-1".into(),
+                mrenclave_new: mn,
+                ceremony_nonce: nonce,
+                responses_tx: tx,
+            })
+            .await
+            .unwrap();
+        let mut rxs = vec![rx];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut got = false;
+        while !got && tokio::time::Instant::now() < deadline {
+            got = signed(&mut rxs).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(got, "a pre-approved delegation is signed on arrival");
+
+        // 5. the approved governance content with another epoch: held, not signed.
+        let before = hits.load(Ordering::SeqCst);
+        let (relay, rx) = gov(MrenclaveSignKind::Governance, m1, 6);
+        let id = relay.request_id.clone();
+        gov_tx.send(relay).await.unwrap();
+        let mut rxs = vec![rx];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !book.pending().to_string().contains(&id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(book.pending().to_string().contains(&id), "held");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        assert!(!signed(&mut rxs).await);
+
+        // 6. a delegation with a nonce nobody approved: held, not signed.
+        let before = hits.load(Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel(8);
+        dl_tx
+            .send(PathADelegationRelay {
+                request_id: "pa-delegation-test-2".into(),
+                mrenclave_new: mn,
+                ceremony_nonce: [5u8; 32],
+                responses_tx: tx,
+            })
+            .await
+            .unwrap();
+        let mut rxs = vec![rx];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !book.pending().to_string().contains("pa-delegation-test-2")
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            book.pending().to_string().contains("pa-delegation-test-2"),
+            "held"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        assert!(!signed(&mut rxs).await);
+        ta.abort();
+        tb.abort();
     }
 }
