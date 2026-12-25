@@ -46,6 +46,7 @@ mod log_view; // C1: member view reports compared after each seq; odd member, sp
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
 mod log_withdraw; // E5/E6: withdrawals in replicated-log mode (reserve, payout, settle pool)
 mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
+mod member_attest; // signer-set member attestation: announce / challenge / response over the mesh
 mod membership_admin;
 mod membership_apply;
 mod membership_canonical;
@@ -3016,6 +3017,59 @@ async fn main() -> Result<()> {
             ),
         ));
     }
+    // Signer-set member attestation (member_attest): this node verifies other nodes' signing
+    // accounts into its enclave, and proves its own when challenged. The holder side needs this
+    // node's signing account (signers config) and its local enclave.
+    let member_groups: Vec<(u32, String)> = shard_router
+        .path_a_groups()
+        .iter()
+        .map(|g| (g.shard_id, g.group_id_hex.clone()))
+        .collect();
+    let member_escrow = xrpl_signer::decode_xrpl_address(&escrow_address).ok();
+    let member_local = match signers_config.as_ref() {
+        Some(cfg) => {
+            let (url, signer) = match (&cfg.local_signer, cfg.signers.first()) {
+                (Some(l), _) => (l.enclave_url.clone(), Some(l)),
+                (None, Some(f)) => (cli.enclave_url.clone(), Some(f)),
+                (None, None) => (cli.enclave_url.clone(), None),
+            };
+            match signer.map(|s| {
+                (
+                    xrpl_signer::decode_xrpl_address(&s.xrpl_address),
+                    s.address.clone(),
+                )
+            }) {
+                Some((Ok(aid), pool_address))
+                    if http_helpers::ensure_loopback_url(&url).is_ok() =>
+                {
+                    Some((url, member_attest::LocalMember::new(&aid, &pool_address)))
+                }
+                Some(_) => {
+                    warn!("member attest: local signer unusable (r-address or non-loopback enclave); this node will not announce its account");
+                    None
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let mut member_attestor = match member_escrow {
+        Some(escrow) => {
+            let (url, local) = match member_local.clone() {
+                Some((url, local)) => (url, Some(local)),
+                None => (cli.enclave_url.clone(), None),
+            };
+            Some(member_attest::MemberAttestor::new(
+                pool_path_a_client::PoolPathAClient::new(&url)?,
+                &escrow,
+                local,
+            ))
+        }
+        None => {
+            warn!("member attest: escrow address does not decode; member attestation disabled");
+            None
+        }
+    };
     let _peer_quote_verifier = tokio::spawn(async move {
         use membership_coordinator::EpochDigestSource;
         use p2p::PeerQuoteMessage as M;
@@ -3028,6 +3082,20 @@ async fn main() -> Result<()> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let now = Instant::now();
+            if matches!(
+                msg,
+                M::MemberAnnounce { .. } | M::MemberChallenge { .. } | M::MemberResponse { .. }
+            ) {
+                if let Some(att) = member_attestor.as_mut() {
+                    if let Some(out) = att.on_message(msg, now_ts, now).await {
+                        if mesh_pub_tx.send(out).await.is_err() {
+                            warn!("member attest: publish channel closed");
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             match msg {
                 M::Announce {
                     peer_pubkey,
@@ -3213,6 +3281,9 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                M::MemberAnnounce { .. } | M::MemberChallenge { .. } | M::MemberResponse { .. } => {
+                    // handled above
+                }
             }
         }
     });
@@ -3320,6 +3391,55 @@ async fn main() -> Result<()> {
             }
         });
         subsystems.running_task(&format!("announcer/shard-{shard_id}"), announcer);
+    }
+
+    // Signer-set member announcer: advertise this node's signing account every
+    // ANNOUNCE_INTERVAL and soon after a new mesh connection, so the other nodes'
+    // enclaves hold a live attestation of it (they challenge, we answer above).
+    if let (Some(escrow), Some((url, local))) = (member_escrow, member_local) {
+        let announcer = member_attest::MemberAttestor::new(
+            pool_path_a_client::PoolPathAClient::new(&url)?,
+            &escrow,
+            Some(local),
+        );
+        let pub_tx = peer_quote_pub_tx.clone();
+        let peers = peer_count.clone();
+        let groups = member_groups.clone();
+        let task = tokio::spawn(async move {
+            let mut last_at: Option<Instant> = None;
+            let mut last_peers = 0u32;
+            let mut tick = tokio::time::interval(member_attest::ANNOUNCE_POLL);
+            loop {
+                tick.tick().await;
+                let n = peers.load(std::sync::atomic::Ordering::Relaxed);
+                let now = Instant::now();
+                let due = match last_at {
+                    None => n > 0,
+                    Some(at) => {
+                        let since = now.saturating_duration_since(at);
+                        since >= member_attest::ANNOUNCE_INTERVAL
+                            || (n > last_peers && since >= member_attest::ANNOUNCE_MIN_SPACING)
+                    }
+                };
+                if !due {
+                    if n < last_peers {
+                        last_peers = n;
+                    }
+                    continue;
+                }
+                let Some(msg) = announcer.announce(&groups, member_attest::now_ts()).await else {
+                    continue;
+                };
+                if pub_tx.send(msg).await.is_err() {
+                    warn!("member announcer channel closed — exiting");
+                    break;
+                }
+                last_at = Some(now);
+                last_peers = n;
+                debug!(peers = n, "queued signer-set member announce");
+            }
+        });
+        subsystems.running_task("member-announcer", task);
     }
 
     // THE OPERATOR ROSTER AUTHORITY, built ONCE and shared by every admin listener below
@@ -3639,6 +3759,11 @@ async fn main() -> Result<()> {
                     signing_tx,
                     current_signers,
                     current_quorum: cfg.quorum as u32,
+                    local_account_id: cfg
+                        .local_signer
+                        .as_ref()
+                        .or(cfg.signers.first())
+                        .and_then(|s| xrpl_signer::decode_xrpl_address(&s.xrpl_address).ok()),
                     mrenclave_governance_tx,
                     spv_baseline_tx,
                     spv_baseline_apply_tx,
