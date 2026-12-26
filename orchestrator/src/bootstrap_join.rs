@@ -427,7 +427,6 @@ async fn precheck_join_members(
         &enclave,
         &escrow,
         &members,
-        crate::member_attest::now_ts(),
         crate::membership_projection::account_id_to_r_address,
     )
     .await

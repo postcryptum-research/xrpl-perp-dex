@@ -24,8 +24,11 @@
 //! set only once its enclave holds a record for every other member
 //! (`bootstrap_join`).
 //!
-//! The `(shard_id, group_id)` a quote binds and the `now_ts` passed to the
-//! enclave are chosen in one place each ([`quote_context`], [`now_ts`]).
+//! A record is keyed by the verifier's context: the verifier's shard and the
+//! escrow's member group ([`member_group`]). The verifier names that context in
+//! its challenge and verifies against it; the holder quotes for it. Values a
+//! peer sends back are never trusted for it. The date the DCAP collateral is
+//! checked at is chosen in one place ([`now_ts`]).
 
 use std::time::{Duration, Instant};
 
@@ -80,20 +83,19 @@ impl LocalMember {
     }
 }
 
-/// The `(shard_id, group_id)` a member-id quote binds: this node's first Path A
-/// group, or shard 0 with an all-zero group when it has none. The verifier
-/// passes back the values the announce carried, so both sides agree.
-pub fn quote_context(groups: &[(u32, String)]) -> (u32, String) {
-    match groups.first() {
-        Some((shard, group)) => (*shard, norm(group)),
-        None => (0, "00".repeat(32)),
-    }
+/// The member group of an escrow: `SHA-256("xperp/member-group/v1|" || escrow)`,
+/// over the 20 raw escrow bytes, as 32-byte hex. The enclave keeps and reads
+/// member records only under this group, so a quote must bind exactly it.
+pub fn member_group(escrow: &[u8; 20]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"xperp/member-group/v1|");
+    h.update(escrow);
+    hex::encode(h.finalize())
 }
 
-/// The `now_ts` handed to the enclave's member-attestation routes. It bounds only how
-/// long an unanswered challenge stays open on the host side; an enclave that ages its
-/// records on its own attested ledger clock ignores it for that purpose. The one place
-/// to change if the routes stop taking it.
+/// The date the enclave checks DCAP collateral against when it verifies a member
+/// quote. The enclave ages its records on its own attested ledger clock, not on this.
 pub fn now_ts() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -105,12 +107,7 @@ pub fn now_ts() -> u64 {
 #[async_trait]
 pub trait MemberEnclave: Send + Sync {
     async fn ecdh_pubkey(&self) -> Result<String>;
-    async fn challenge(
-        &self,
-        escrow: &str,
-        account_id: &str,
-        now_ts: u64,
-    ) -> Result<Option<String>>;
+    async fn challenge(&self, escrow: &str, account_id: &str) -> Result<Option<String>>;
     async fn quote(
         &self,
         shard_id: u32,
@@ -130,7 +127,7 @@ pub trait MemberEnclave: Send + Sync {
         now_ts: u64,
         nonce: &str,
     ) -> Result<Option<String>>;
-    async fn lookup(&self, escrow: &str, account_id: &str, now_ts: u64) -> Result<MemberLookup>;
+    async fn lookup(&self, escrow: &str, account_id: &str) -> Result<MemberLookup>;
 }
 
 #[async_trait]
@@ -138,14 +135,8 @@ impl MemberEnclave for PoolPathAClient {
     async fn ecdh_pubkey(&self) -> Result<String> {
         PoolPathAClient::ecdh_pubkey(self).await
     }
-    async fn challenge(
-        &self,
-        escrow: &str,
-        account_id: &str,
-        now_ts: u64,
-    ) -> Result<Option<String>> {
-        self.attest_member_challenge(escrow, account_id, now_ts)
-            .await
+    async fn challenge(&self, escrow: &str, account_id: &str) -> Result<Option<String>> {
+        self.attest_member_challenge(escrow, account_id).await
     }
     async fn quote(
         &self,
@@ -180,8 +171,8 @@ impl MemberEnclave for PoolPathAClient {
         )
         .await
     }
-    async fn lookup(&self, escrow: &str, account_id: &str, now_ts: u64) -> Result<MemberLookup> {
-        self.attest_member_lookup(escrow, account_id, now_ts).await
+    async fn lookup(&self, escrow: &str, account_id: &str) -> Result<MemberLookup> {
+        self.attest_member_lookup(escrow, account_id).await
     }
 }
 
@@ -196,6 +187,10 @@ pub struct MemberAttestor<E> {
     /// The escrow this node serves, 20-byte hex. Announces for another escrow
     /// are ignored.
     escrow: String,
+    /// This node's shard: the shard its enclave keys member records under.
+    shard_id: u32,
+    /// [`member_group`] of `escrow`.
+    group_id: String,
     /// `None` when this node has no signing account configured: it still
     /// verifies others, but never announces or answers.
     local: Option<LocalMember>,
@@ -205,10 +200,13 @@ pub struct MemberAttestor<E> {
 }
 
 impl<E: MemberEnclave> MemberAttestor<E> {
-    pub fn new(enclave: E, escrow: &[u8; 20], local: Option<LocalMember>) -> Self {
+    /// `shard_id` is the shard of `enclave` (the one its records are keyed by).
+    pub fn new(enclave: E, escrow: &[u8; 20], shard_id: u32, local: Option<LocalMember>) -> Self {
         Self {
             enclave,
             escrow: hex::encode(escrow),
+            shard_id,
+            group_id: member_group(escrow),
             local,
             outstanding: Outstanding::default(),
             challenge_gate: RateGate::default(),
@@ -217,11 +215,7 @@ impl<E: MemberEnclave> MemberAttestor<E> {
     }
 
     /// This node's announce, if it has a signing account.
-    pub async fn announce(
-        &self,
-        groups: &[(u32, String)],
-        now_ts: u64,
-    ) -> Option<PeerQuoteMessage> {
+    pub async fn announce(&self, now_ts: u64) -> Option<PeerQuoteMessage> {
         let local = self.local.as_ref()?;
         let pk = match self.enclave.ecdh_pubkey().await {
             Ok(pk) => norm(&pk),
@@ -230,13 +224,12 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                 return None;
             }
         };
-        let (shard_id, group_id) = quote_context(groups);
         Some(PeerQuoteMessage::MemberAnnounce {
             escrow: self.escrow.clone(),
             account_id: local.account_id.clone(),
             peer_pubkey: pk,
-            shard_id,
-            group_id,
+            shard_id: self.shard_id,
+            group_id: self.group_id.clone(),
             timestamp: now_ts,
         })
     }
@@ -254,8 +247,9 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                 escrow,
                 account_id,
                 peer_pubkey,
-                shard_id,
-                group_id,
+                // The verifier challenges for its own context, whatever the announce says.
+                shard_id: _,
+                group_id: _,
                 timestamp: _,
             } => {
                 let key = MemberKey::new(&escrow, &account_id);
@@ -273,11 +267,7 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                 if !self.challenge_gate.allow(&gate_key, now) {
                     return None;
                 }
-                let nonce = match self
-                    .enclave
-                    .challenge(&key.escrow, &key.account_id, now_ts)
-                    .await
-                {
+                let nonce = match self.enclave.challenge(&key.escrow, &key.account_id).await {
                     Ok(Some(n)) => norm(&n),
                     Ok(None) => {
                         debug!("member attest: local enclave records no members; announce ignored");
@@ -301,8 +291,8 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                     escrow: key.escrow,
                     account_id: key.account_id,
                     peer_pubkey: norm(&peer_pubkey),
-                    shard_id,
-                    group_id: norm(&group_id),
+                    shard_id: self.shard_id,
+                    group_id: self.group_id.clone(),
                     nonce,
                 })
             }
@@ -325,6 +315,12 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                     warn!("member attest: malformed challenge nonce dropped");
                     return None;
                 }
+                let group_id = norm(&group_id);
+                if group_id != self.group_id {
+                    // A quote for any other group makes a record no gate reads.
+                    debug!("member attest: challenge for another member group dropped");
+                    return None;
+                }
                 let my_pk = match self.enclave.ecdh_pubkey().await {
                     Ok(pk) => norm(&pk),
                     Err(e) => {
@@ -340,7 +336,6 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                     debug!(verifier = %verifier_pubkey, "member attest: challenge rate-limited");
                     return None;
                 }
-                let group_id = norm(&group_id);
                 let pool_address = local.pool_address.clone();
                 let quote = match self
                     .enclave
@@ -375,6 +370,9 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                 quote,
             } => {
                 let key = MemberKey::new(&escrow, &account_id);
+                if shard_id != self.shard_id || norm(&group_id) != self.group_id {
+                    return None; // quoted for a context other than the one we asked for
+                }
                 if !self.outstanding.answers(&key, &nonce, now) {
                     return None; // not an answer to a challenge of ours
                 }
@@ -392,8 +390,8 @@ impl<E: MemberEnclave> MemberAttestor<E> {
                     .verify(
                         &quote,
                         &norm(&peer_pubkey),
-                        shard_id,
-                        &norm(&group_id),
+                        self.shard_id,
+                        &self.group_id,
                         &key.escrow,
                         &key.account_id,
                         now_ts,
@@ -445,13 +443,12 @@ pub async fn precheck_newcomers<E: MemberEnclave + ?Sized>(
     enclave: &E,
     escrow: &[u8; 20],
     newcomers: &[[u8; 20]],
-    now_ts: u64,
     render: impl Fn(&[u8; 20]) -> String,
 ) -> Result<()> {
     let escrow_hex = hex::encode(escrow);
     let mut missing = Vec::new();
     for a in newcomers {
-        match enclave.lookup(&escrow_hex, &hex::encode(a), now_ts).await {
+        match enclave.lookup(&escrow_hex, &hex::encode(a)).await {
             Ok(MemberLookup::Attested { .. }) => {}
             Ok(MemberLookup::NotAttested { rc }) => {
                 missing.push(format!("{} (rc {rc})", render(a)))
@@ -520,7 +517,7 @@ mod tests {
         async fn ecdh_pubkey(&self) -> Result<String> {
             Ok(format!("0x{}", self.pk.to_uppercase()))
         }
-        async fn challenge(&self, e: &str, a: &str, _t: u64) -> Result<Option<String>> {
+        async fn challenge(&self, e: &str, a: &str) -> Result<Option<String>> {
             self.calls
                 .lock()
                 .unwrap()
@@ -556,7 +553,7 @@ mod tests {
                 Ok(None)
             }
         }
-        async fn lookup(&self, _e: &str, a: &str, _t: u64) -> Result<MemberLookup> {
+        async fn lookup(&self, _e: &str, a: &str) -> Result<MemberLookup> {
             if self.lookup_err {
                 anyhow::bail!("connection refused");
             }
@@ -581,6 +578,7 @@ mod tests {
         MemberAttestor::new(
             Mock::new(&pk("bb")),
             &ESCROW,
+            0,
             Some(LocalMember::new(
                 &PEER,
                 "0x0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B",
@@ -592,18 +590,17 @@ mod tests {
         MemberAttestor::new(
             Mock::new(&pk("aa")),
             &ESCROW,
+            0,
             Some(LocalMember::new(&ME, &"0a".repeat(20))),
         )
     }
-
-    const GROUPS: &[(u32, String)] = &[];
 
     #[tokio::test]
     async fn full_round_records_the_member() {
         let t = Instant::now();
         let mut v = verifier();
         let mut h = holder();
-        let ann = h.announce(GROUPS, 9).await.expect("holder announces");
+        let ann = h.announce(9).await.expect("holder announces");
         let ch = v.on_message(ann, 9, t).await.expect("verifier challenges");
         match &ch {
             PeerQuoteMessage::MemberChallenge {
@@ -639,7 +636,7 @@ mod tests {
             format!(
                 "verify q {} 0 {} {} {} {}",
                 pk("bb"),
-                "00".repeat(32),
+                member_group(&ESCROW),
                 hex::encode(ESCROW),
                 hex::encode(PEER),
                 "ab".repeat(32)
@@ -660,11 +657,11 @@ mod tests {
             account_id: hex::encode(PEER),
             peer_pubkey: pk("bb"),
             shard_id: 0,
-            group_id: "00".repeat(32),
+            group_id: member_group(&ESCROW),
             timestamp: 0,
         };
         assert!(v.on_message(other, 0, t).await.is_none());
-        let own = v.announce(GROUPS, 0).await.unwrap();
+        let own = v.announce(0).await.unwrap();
         assert!(v.on_message(own, 0, t).await.is_none());
         assert!(v.enclave.calls().is_empty(), "no challenge issued");
     }
@@ -679,7 +676,7 @@ mod tests {
             account_id: hex::encode(account),
             peer_pubkey: peer.into(),
             shard_id: 0,
-            group_id: "00".repeat(32),
+            group_id: member_group(&ESCROW),
             nonce: "ab".repeat(32),
         };
         assert!(h.on_message(mk(&ME, &pk("bb")), 0, t).await.is_none());
@@ -690,15 +687,15 @@ mod tests {
             account_id: hex::encode(PEER),
             peer_pubkey: pk("bb"),
             shard_id: 0,
-            group_id: "00".repeat(32),
+            group_id: member_group(&ESCROW),
             nonce: "zz".into(),
         };
         assert!(h.on_message(bad_nonce, 0, t).await.is_none());
         assert!(h.enclave.calls().is_empty(), "no quote made");
         // A node without a signing account never answers.
-        let mut none = MemberAttestor::new(Mock::new(&pk("bb")), &ESCROW, None);
+        let mut none = MemberAttestor::new(Mock::new(&pk("bb")), &ESCROW, 0, None);
         assert!(none.on_message(mk(&PEER, &pk("bb")), 0, t).await.is_none());
-        assert!(none.announce(GROUPS, 0).await.is_none());
+        assert!(none.announce(0).await.is_none());
     }
 
     #[tokio::test]
@@ -711,7 +708,7 @@ mod tests {
             account_id: hex::encode(PEER),
             peer_pubkey: pk("bb"),
             shard_id: 0,
-            group_id: "00".repeat(32),
+            group_id: member_group(&ESCROW),
             nonce: nonce.into(),
             quote: "q".into(),
         };
@@ -720,7 +717,7 @@ mod tests {
             .await
             .is_none());
         // Now open a challenge, then answer it with the wrong nonce / wrong addressee.
-        let ann = holder().announce(GROUPS, 0).await.unwrap();
+        let ann = holder().announce(0).await.unwrap();
         v.on_message(ann, 0, t).await.unwrap();
         assert!(v
             .on_message(resp(pk("aa"), &"cd".repeat(32)), 0, t)
@@ -743,7 +740,7 @@ mod tests {
         v.enclave.verify_ok = false;
         let mut h = holder();
         let ch = v
-            .on_message(h.announce(GROUPS, 0).await.unwrap(), 0, t)
+            .on_message(h.announce(0).await.unwrap(), 0, t)
             .await
             .unwrap();
         let resp = h.on_message(ch, 0, t).await.unwrap();
@@ -758,7 +755,7 @@ mod tests {
         let t = Instant::now();
         let mut v = verifier();
         v.enclave.supported = false;
-        let ann = holder().announce(GROUPS, 0).await.unwrap();
+        let ann = holder().announce(0).await.unwrap();
         assert!(v.on_message(ann, 0, t).await.is_none());
     }
 
@@ -768,20 +765,16 @@ mod tests {
         let mut v = verifier();
         let h = holder();
         assert!(v
-            .on_message(h.announce(GROUPS, 0).await.unwrap(), 0, t)
+            .on_message(h.announce(0).await.unwrap(), 0, t)
             .await
             .is_some());
         assert!(v
-            .on_message(
-                h.announce(GROUPS, 0).await.unwrap(),
-                0,
-                t + Duration::from_secs(1)
-            )
+            .on_message(h.announce(0).await.unwrap(), 0, t + Duration::from_secs(1))
             .await
             .is_none());
         assert!(v
             .on_message(
-                h.announce(GROUPS, 0).await.unwrap(),
+                h.announce(0).await.unwrap(),
                 0,
                 t + crate::mesh_attest::MIN_INTERVAL
             )
@@ -790,11 +783,104 @@ mod tests {
     }
 
     #[test]
-    fn quote_context_is_the_first_group_or_zero() {
-        assert_eq!(quote_context(&[]), (0, "00".repeat(32)));
+    fn member_group_matches_the_enclave_derivation() {
+        // SHA-256("xperp/member-group/v1|" || escrow), computed independently with hashlib.
         assert_eq!(
-            quote_context(&[(3, "0xAB".to_string() + &"00".repeat(31)), (4, "cd".into())]),
-            (3, "ab".to_string() + &"00".repeat(31))
+            member_group(&[0xe0; 20]),
+            "acb702c4b0b9bb7599986904605951b58d90668aea8bccdba21077fe82ea5a78"
+        );
+        let mut e = [0u8; 20];
+        for (i, b) in e.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        assert_eq!(
+            member_group(&e),
+            "07edd259518f54973ec679e3d379503144c6031ca64dad874a54eeb8b4c9a2c1"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_verifier_challenges_and_verifies_for_its_own_context() {
+        let t = Instant::now();
+        let mut v = MemberAttestor::new(Mock::new(&pk("aa")), &ESCROW, 7, None);
+        // The announce names another shard and group; the challenge carries the verifier's.
+        let ann = PeerQuoteMessage::MemberAnnounce {
+            escrow: hex::encode(ESCROW),
+            account_id: hex::encode(PEER),
+            peer_pubkey: pk("bb"),
+            shard_id: 3,
+            group_id: "cd".repeat(32),
+            timestamp: 0,
+        };
+        match v.on_message(ann, 0, t).await.expect("challenge") {
+            PeerQuoteMessage::MemberChallenge {
+                shard_id, group_id, ..
+            } => {
+                assert_eq!(shard_id, 7);
+                assert_eq!(group_id, member_group(&ESCROW));
+            }
+            other => panic!("expected a challenge, got {}", other.kind()),
+        }
+        let resp = |shard_id: u32, group_id: String| PeerQuoteMessage::MemberResponse {
+            verifier_pubkey: pk("aa"),
+            escrow: hex::encode(ESCROW),
+            account_id: hex::encode(PEER),
+            peer_pubkey: pk("bb"),
+            shard_id,
+            group_id,
+            nonce: "ab".repeat(32),
+            quote: "q".into(),
+        };
+        // A response quoted for another context never reaches the enclave's verifier.
+        assert!(v
+            .on_message(resp(0, member_group(&ESCROW)), 0, t)
+            .await
+            .is_none());
+        assert!(v.on_message(resp(7, "cd".repeat(32)), 0, t).await.is_none());
+        assert!(!v.enclave.calls().iter().any(|c| c.starts_with("verify")));
+        assert!(v
+            .on_message(resp(7, member_group(&ESCROW)), 0, t)
+            .await
+            .is_none());
+        let verify = v
+            .enclave
+            .calls()
+            .into_iter()
+            .find(|c| c.starts_with("verify"))
+            .expect("verified");
+        assert!(
+            verify.contains(&format!(" 7 {} ", member_group(&ESCROW))),
+            "{verify}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_holder_quotes_only_for_the_escrow_member_group() {
+        let t = Instant::now();
+        let mut h = holder();
+        let ch = |group_id: String| PeerQuoteMessage::MemberChallenge {
+            verifier_pubkey: pk("aa"),
+            escrow: hex::encode(ESCROW),
+            account_id: hex::encode(PEER),
+            peer_pubkey: pk("bb"),
+            shard_id: 5,
+            group_id,
+            nonce: "ab".repeat(32),
+        };
+        assert!(h.on_message(ch("00".repeat(32)), 0, t).await.is_none());
+        assert!(h.enclave.calls().is_empty(), "no quote for another group");
+        assert!(h
+            .on_message(ch(member_group(&ESCROW)), 0, t)
+            .await
+            .is_some());
+        assert_eq!(
+            h.enclave.calls()[0],
+            format!(
+                "quote 5 {} {} {}",
+                member_group(&ESCROW),
+                "ab".repeat(32),
+                "0b".repeat(20)
+            )
         );
     }
 
@@ -817,11 +903,9 @@ mod tests {
         let m = Mock::new(&pk("aa"));
         m.records.lock().unwrap().push(hex::encode(PEER));
         let r = |a: &[u8; 20]| format!("r{}", hex::encode(&a[..2]));
-        precheck_newcomers(&m, &ESCROW, &[PEER], 0, r)
-            .await
-            .unwrap();
-        precheck_newcomers(&m, &ESCROW, &[], 0, r).await.unwrap();
-        let e = precheck_newcomers(&m, &ESCROW, &[PEER, [9u8; 20]], 0, r)
+        precheck_newcomers(&m, &ESCROW, &[PEER], r).await.unwrap();
+        precheck_newcomers(&m, &ESCROW, &[], r).await.unwrap();
+        let e = precheck_newcomers(&m, &ESCROW, &[PEER, [9u8; 20]], r)
             .await
             .unwrap_err()
             .to_string();
@@ -830,12 +914,12 @@ mod tests {
 
         let mut old = Mock::new(&pk("aa"));
         old.supported = false;
-        precheck_newcomers(&old, &ESCROW, &[[9u8; 20]], 0, r)
+        precheck_newcomers(&old, &ESCROW, &[[9u8; 20]], r)
             .await
             .unwrap();
         let mut down = Mock::new(&pk("aa"));
         down.lookup_err = true;
-        precheck_newcomers(&down, &ESCROW, &[[9u8; 20]], 0, r)
+        precheck_newcomers(&down, &ESCROW, &[[9u8; 20]], r)
             .await
             .unwrap();
     }

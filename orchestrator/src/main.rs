@@ -3042,11 +3042,17 @@ async fn main() -> Result<()> {
     // Signer-set member attestation (member_attest): this node verifies other nodes' signing
     // accounts into its enclave, and proves its own when challenged. The holder side needs this
     // node's signing account (signers config) and its local enclave.
-    let member_groups: Vec<(u32, String)> = shard_router
-        .path_a_groups()
-        .iter()
-        .map(|g| (g.shard_id, g.group_id_hex.clone()))
-        .collect();
+    // A node's enclave keys member records by its own shard: the shard configured for the
+    // enclave URL the attestor talks to, or 0 on a node whose shards config does not name it
+    // (a single-shard node).
+    let member_shard = |url: &str| -> u32 {
+        shard_router.shard_of_url(url).unwrap_or_else(|| {
+            if shard_router.count() > 1 {
+                warn!(url = %url, "member attest: no configured shard has this enclave URL; using shard 0");
+            }
+            0
+        })
+    };
     let member_escrow = xrpl_signer::decode_xrpl_address(&escrow_address).ok();
     let member_local = match signers_config.as_ref() {
         Some(cfg) => {
@@ -3084,6 +3090,7 @@ async fn main() -> Result<()> {
             Some(member_attest::MemberAttestor::new(
                 pool_path_a_client::PoolPathAClient::new(&url)?,
                 &escrow,
+                member_shard(&url),
                 local,
             ))
         }
@@ -3422,11 +3429,11 @@ async fn main() -> Result<()> {
         let announcer = member_attest::MemberAttestor::new(
             pool_path_a_client::PoolPathAClient::new(&url)?,
             &escrow,
+            member_shard(&url),
             Some(local),
         );
         let pub_tx = peer_quote_pub_tx.clone();
         let peers = peer_count.clone();
-        let groups = member_groups.clone();
         let task = tokio::spawn(async move {
             let mut last_at: Option<Instant> = None;
             let mut last_peers = 0u32;
@@ -3449,7 +3456,7 @@ async fn main() -> Result<()> {
                     }
                     continue;
                 }
-                let Some(msg) = announcer.announce(&groups, member_attest::now_ts()).await else {
+                let Some(msg) = announcer.announce(member_attest::now_ts()).await else {
                     continue;
                 };
                 if pub_tx.send(msg).await.is_err() {

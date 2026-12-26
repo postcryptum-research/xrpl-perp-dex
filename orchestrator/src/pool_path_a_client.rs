@@ -228,12 +228,10 @@ impl PoolPathAClient {
         &self,
         escrow_hex: &str,
         account_id_hex: &str,
-        now_ts: u64,
     ) -> Result<Option<String>> {
         let body = serde_json::json!({
             "escrow_account_id": escrow_hex,
             "account_id": account_id_hex,
-            "now_ts": now_ts,
         });
         let url = format!("{}{}", self.base_url, "/pool/attest/member-challenge");
         let resp = self.client.post(&url).json(&body).send().await?;
@@ -282,7 +280,8 @@ impl PoolPathAClient {
 
     /// `POST /v1/pool/attest/verify-member-quote` — the local enclave verifies a member-id quote
     /// against the challenge it issued and, on success, records `(escrow, account_id)` as an
-    /// attested member. Returns the verified MRENCLAVE; `Ok(None)` on a 403 refusal.
+    /// attested member. Returns the verified MRENCLAVE; `Ok(None)` on a 403 refusal. `now_ts` is
+    /// only the date the DCAP collateral is checked at.
     #[allow(clippy::too_many_arguments)]
     pub async fn attest_verify_member_quote(
         &self,
@@ -322,12 +321,10 @@ impl PoolPathAClient {
         &self,
         escrow_hex: &str,
         account_id_hex: &str,
-        now_ts: u64,
     ) -> Result<MemberLookup> {
         let body = serde_json::json!({
             "escrow_account_id": escrow_hex,
             "account_id": account_id_hex,
-            "now_ts": now_ts,
         });
         let url = format!("{}{}", self.base_url, "/pool/attest/member-lookup");
         let resp = self.client.post(&url).json(&body).send().await?;
@@ -749,10 +746,20 @@ mod tests {
         AxumJson(json!({ "status": "success", "nonce": "0x".to_string() + &"6e".repeat(32) }))
     }
 
+    /// The enclave's member-challenge and member-lookup handlers read exactly these two fields.
+    fn assert_member_key_body(body: &Value) {
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("json object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["account_id", "escrow_account_id"], "{body}");
+    }
+
     async fn mock_attest_member_challenge(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
-        for f in ["escrow_account_id", "account_id", "now_ts"] {
-            assert!(body.get(f).is_some(), "missing required field: {f}");
-        }
+        assert_member_key_body(&body);
         AxumJson(json!({ "status": "success", "nonce": "0x".to_string() + &"6f".repeat(32) }))
     }
 
@@ -777,14 +784,12 @@ mod tests {
     }
 
     async fn mock_attest_member_lookup(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
-        for f in ["escrow_account_id", "account_id", "now_ts"] {
-            assert!(body.get(f).is_some(), "missing required field: {f}");
-        }
+        assert_member_key_body(&body);
         if body["account_id"].as_str() == Some(&"01".repeat(20)) {
             AxumJson(json!({
                 "status": "success", "attested": true,
                 "mrenclave": "3a".repeat(32), "ecdh_pubkey": "02".to_string() + &"aa".repeat(32),
-                "attested_ts": 7,
+                "attested_clock": 7,
             }))
         } else {
             AxumJson(json!({ "status": "success", "attested": false, "rc": -472 }))
@@ -922,7 +927,7 @@ mod tests {
         let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
         let escrow = "e0".repeat(20);
         let n = c
-            .attest_member_challenge(&escrow, &"01".repeat(20), 5)
+            .attest_member_challenge(&escrow, &"01".repeat(20))
             .await
             .unwrap();
         assert_eq!(n.as_deref(), Some("6f".repeat(32).as_str()));
@@ -950,7 +955,7 @@ mod tests {
             "lowercase, no 0x"
         );
         assert_eq!(
-            c.attest_member_lookup(&escrow, &"01".repeat(20), 5)
+            c.attest_member_lookup(&escrow, &"01".repeat(20))
                 .await
                 .unwrap(),
             MemberLookup::Attested {
@@ -958,7 +963,7 @@ mod tests {
             }
         );
         assert_eq!(
-            c.attest_member_lookup(&escrow, &"02".repeat(20), 5)
+            c.attest_member_lookup(&escrow, &"02".repeat(20))
                 .await
                 .unwrap(),
             MemberLookup::NotAttested { rc: -472 }
@@ -981,9 +986,9 @@ mod tests {
         let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
         let e = "e0".repeat(20);
         let a = "01".repeat(20);
-        assert_eq!(c.attest_member_challenge(&e, &a, 1).await.unwrap(), None);
+        assert_eq!(c.attest_member_challenge(&e, &a).await.unwrap(), None);
         assert_eq!(
-            c.attest_member_lookup(&e, &a, 1).await.unwrap(),
+            c.attest_member_lookup(&e, &a).await.unwrap(),
             MemberLookup::Unsupported
         );
         assert_eq!(

@@ -218,7 +218,6 @@ async fn precheck_newcomers_local(
         &enclave,
         &state.escrow,
         newcomers,
-        crate::member_attest::now_ts(),
         crate::membership_projection::account_id_to_r_address,
     )
     .await
