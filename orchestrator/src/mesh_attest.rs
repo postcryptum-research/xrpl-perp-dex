@@ -51,16 +51,25 @@ pub fn norm(hex: &str) -> String {
     hex.trim_start_matches("0x").to_ascii_lowercase()
 }
 
-/// Challenges this node issued, awaiting the peer's response.
-#[derive(Default)]
-pub struct Outstanding {
-    open: HashMap<PeerKey, (String, Instant)>,
+/// Challenges this node issued, awaiting the peer's response. Keyed by the
+/// peer identity the challenge is for: [`PeerKey`] for the mesh quote, or the
+/// member key of `member_attest`.
+pub struct Outstanding<K = PeerKey> {
+    open: HashMap<K, (String, Instant)>,
 }
 
-impl Outstanding {
+impl<K> Default for Outstanding<K> {
+    fn default() -> Self {
+        Self {
+            open: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Outstanding<K> {
     /// Record a newly issued challenge; replaces any earlier one for the same
     /// peer (the enclave does the same).
-    pub fn record(&mut self, key: PeerKey, nonce: &str, now: Instant) {
+    pub fn record(&mut self, key: K, nonce: &str, now: Instant) {
         self.open
             .retain(|_, (_, at)| now.saturating_duration_since(*at) <= CHALLENGE_TTL);
         if self.open.len() >= MAX_ENTRIES && !self.open.contains_key(&key) {
@@ -77,7 +86,7 @@ impl Outstanding {
     }
 
     /// Does this response answer an open, unexpired challenge of ours?
-    pub fn answers(&self, key: &PeerKey, nonce: &str, now: Instant) -> bool {
+    pub fn answers(&self, key: &K, nonce: &str, now: Instant) -> bool {
         match self.open.get(key) {
             Some((n, at)) => {
                 *n == norm(nonce) && now.saturating_duration_since(*at) <= CHALLENGE_TTL
@@ -87,7 +96,7 @@ impl Outstanding {
     }
 
     /// The enclave admitted the response: close the challenge.
-    pub fn complete(&mut self, key: &PeerKey, nonce: &str) {
+    pub fn complete(&mut self, key: &K, nonce: &str) {
         if matches!(self.open.get(key), Some((n, _)) if *n == norm(nonce)) {
             self.open.remove(key);
         }
