@@ -244,6 +244,19 @@ pub fn sign_patha_migrate_descriptor(
     Ok((digest, sig))
 }
 
+/// One role's signature over a join ticket (`join_ticket::JoinTicketRequest`): the digest is
+/// recomputed from the request's fields and must equal the digest it records. Same key and same
+/// refusal as every other governance signature.
+pub fn sign_join_ticket(
+    key_pem: &str,
+    req: &crate::join_ticket::JoinTicketRequest,
+    authority: &GovAuthority,
+) -> Result<([u8; 32], [u8; 64])> {
+    let digest = req.checked_digest()?;
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
+    Ok((digest, sig))
+}
+
 /// One role's signature authorizing this node's enclave to clear a latched NOT-OK escrow posture
 /// (`escrow_posture::clear_digest`): bound to the exact NOT-OK event (its ledger and reasons), the
 /// next clear counter, and the generation. Same key and same refusal as every other governance signature.

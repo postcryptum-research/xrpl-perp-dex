@@ -112,6 +112,37 @@ pub fn compute_membership_descriptor_digest(
     h.finalize().into()
 }
 
+/// The governance JOIN TICKET: the membership descriptor of `epoch` extended by the joining node's
+/// AccountID and the single-use nonce its enclave issued for this join. A node with no set adopts a
+/// set at epoch > 1 only under k governance roles' signatures over this digest, recomputed in-enclave
+/// with the nonce it holds, so a ticket signed for an earlier join (or a set's plain descriptor) does
+/// not seal it. Byte-for-byte mirror of the enclave's `compute_membership_join_ticket_digest`;
+/// pinned cross-language in the tests.
+pub const MEMBERSHIP_JOIN_TICKET_DOMAIN: &[u8] = b"PERP_MEMBERSHIP_JOIN_TICKET_v1";
+#[allow(clippy::too_many_arguments)]
+pub fn compute_membership_join_ticket_digest(
+    op: u8,
+    escrow: &[u8; 20],
+    epoch: u64,
+    prev_epoch_hash: &[u8; 32],
+    set_hash: &[u8; 32],
+    member: &[u8; 32],
+    joiner_account_id: &[u8; 20],
+    enclave_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MEMBERSHIP_JOIN_TICKET_DOMAIN);
+    h.update([op]);
+    h.update(escrow);
+    h.update(epoch.to_le_bytes());
+    h.update(prev_epoch_hash);
+    h.update(set_hash);
+    h.update(member);
+    h.update(joiner_account_id);
+    h.update(enclave_nonce);
+    h.finalize().into()
+}
+
 /// The governance authorization of a state migration (an MRENCLAVE upgrade): the bytes the
 /// owner's role keys sign and the NEW enclave recomputes at import from the payload's escrow, the
 /// admitted source measurement and its own. Byte-for-byte mirror of the enclave's
@@ -169,6 +200,47 @@ mod tests {
             "Rust descriptor digest diverged from the enclave C++ — every operator signature \
              would fail-close. Fix the canonical encoding, do not update this vector blindly."
         );
+    }
+
+    /// CROSS-LANGUAGE PIN: the join ticket digest. The enclave's test_membership_descriptor_verify
+    /// carries the same vector (op 1, escrow 0x10, epoch 7, prev 0x20, set 0x30, member 0x40, joiner
+    /// 0x50, nonce 0x60); a drift on either side fails both.
+    #[test]
+    fn join_ticket_digest_matches_the_enclave_vector() {
+        let d = compute_membership_join_ticket_digest(
+            1,
+            &[0x10; 20],
+            7,
+            &[0x20; 32],
+            &[0x30; 32],
+            &[0x40; 32],
+            &[0x50; 20],
+            &[0x60; 32],
+        );
+        assert_eq!(
+            hex::encode(d),
+            "63cd8160dfc02b921cc2599d3e212d26a4cce9e02c55ed48e55bd18accf704fc"
+        );
+        let plain = compute_membership_descriptor_digest(
+            1,
+            &[0x10; 20],
+            7,
+            &[0x20; 32],
+            &[0x30; 32],
+            &[0x40; 32],
+        );
+        assert_ne!(d, plain, "a ticket is never the plain descriptor");
+        let other_nonce = compute_membership_join_ticket_digest(
+            1,
+            &[0x10; 20],
+            7,
+            &[0x20; 32],
+            &[0x30; 32],
+            &[0x40; 32],
+            &[0x50; 20],
+            &[0x61; 32],
+        );
+        assert_ne!(d, other_nonce, "the nonce is bound");
     }
 
     /// Domain separation (the enclave side asserts the same): the descriptor digest must NOT equal

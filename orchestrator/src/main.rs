@@ -23,6 +23,7 @@ mod enclave_store_codes; // the enclave's incremental sealed-state store codes (
 mod escrow_posture;
 mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod http_helpers;
+mod join_ticket;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_allowlist; // upgrade tooling: the E9 allowlist proposal (build the descriptor fields; propose with the offline signature)
 mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
@@ -848,6 +849,50 @@ enum Command {
         gov_sigs_hex: String,
     },
 
+    /// One governance role's signature over a JOIN TICKET: the request a joining node's
+    /// orchestrator records (`join-ticket-pending` prints it; save it to a file). Every signed field
+    /// is printed before signing; the digest is recomputed from the fields. Combine the role
+    /// signatures with `gov-combine-sigs`, then hand them to the node with `join-ticket-supply`.
+    SignJoinTicket {
+        /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
+        #[arg(long, alias = "role-key")]
+        key_file: PathBuf,
+        /// The request JSON (the output of `join-ticket-pending`).
+        #[arg(long)]
+        request: PathBuf,
+        /// TEST-ONLY override of the governance role keys (see `sign-descriptor-digest`).
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file, the input of `gov-combine-sigs`.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
+    },
+
+    /// Print this joining node's outstanding join ticket request (JSON), or `null`.
+    JoinTicketPending {
+        /// The join admin listener: the socket path given to --join-admin-listen.
+        #[arg(long)]
+        admin: String,
+    },
+
+    /// Hand the combined governance signatures for the outstanding join ticket to this node.
+    JoinTicketSupply {
+        /// The join admin listener: the socket path given to --join-admin-listen.
+        #[arg(long)]
+        admin: String,
+        /// The request's epoch.
+        #[arg(long)]
+        authority_epoch: u64,
+        /// The request's join nonce (hex).
+        #[arg(long)]
+        join_nonce: String,
+        /// `descriptor_sigs_hex` from `gov-combine-sigs`.
+        #[arg(long)]
+        descriptor_sigs: String,
+    },
+
     SignPathaMigrateDescriptor {
         /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
         #[arg(long, alias = "role-key")]
@@ -1218,6 +1263,12 @@ struct RunArgs {
     /// so those requests are held unsigned until they expire.
     #[arg(long)]
     log_propose_listen: Option<String>,
+
+    /// The admin listener (a unix socket path, or a loopback port) of a node that JOINS a signer set
+    /// at epoch > 1: `join-ticket-pending` reads the governance join ticket request its join brain
+    /// recorded, `join-ticket-supply` hands back the roles' signatures. Without it such a join waits.
+    #[arg(long)]
+    join_admin_listen: Option<String>,
 
     /// Upgrade tooling: start with this node's log producer QUIESCED (it begins no batch until an
     /// operator resumes it: `POST /v1/admin/log/resume` on --log-propose-listen). Default off: a
@@ -2289,6 +2340,54 @@ async fn main() -> Result<()> {
             let st = perp.escrow_posture_status().await?;
             println!("{st}");
             return Ok(());
+        }
+        Some(Command::SignJoinTicket {
+            key_file,
+            request,
+            expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
+        }) => {
+            let raw = std::fs::read_to_string(&request)
+                .with_context(|| format!("cannot read {}", request.display()))?;
+            let req: join_ticket::JoinTicketRequest =
+                serde_json::from_str(&raw).context("the request is not a join ticket request")?;
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) = sign_descriptor::sign_join_ticket(&key_pem, &req, &authority)?;
+            join_ticket::print_request(&req, &digest);
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
+            println!();
+            println!(
+                "Combine the role signatures with `gov-combine-sigs`, then on the joining node:"
+            );
+            println!(
+                "  join-ticket-supply --admin <socket> --authority-epoch {} --join-nonce {} \\",
+                req.authority_epoch, req.join_nonce
+            );
+            println!("    --descriptor-sigs <descriptor_sigs_hex>");
+            return Ok(());
+        }
+        Some(Command::JoinTicketPending { admin }) => {
+            return join_ticket::cli_pending(&admin).await;
+        }
+        Some(Command::JoinTicketSupply {
+            admin,
+            authority_epoch,
+            join_nonce,
+            descriptor_sigs,
+        }) => {
+            return join_ticket::cli_supply(
+                &admin,
+                &join_ticket::JoinTicketSupply {
+                    authority_epoch,
+                    join_nonce,
+                    descriptor_sigs,
+                },
+            )
+            .await;
         }
         Some(Command::SignPathaMigrateDescriptor {
             key_file,
@@ -3656,7 +3755,28 @@ async fn main() -> Result<()> {
                         .trim_end_matches("/v1")
                         .trim_end_matches('/')
                         .to_string();
+                    let join_tickets = match cli.join_admin_listen.clone() {
+                        Some(addr) => {
+                            let book = join_ticket::JoinTickets::new();
+                            let app = join_ticket::router(book.clone());
+                            tokio::spawn(async move {
+                                if let Err(e) = admin_listen::serve_admin(
+                                    "join-admin-listen",
+                                    &addr,
+                                    app,
+                                    "join-ticket",
+                                )
+                                .await
+                                {
+                                    error!("join ticket admin listener exited: {e}");
+                                }
+                            });
+                            Some(book)
+                        }
+                        None => None,
+                    };
                     let brain = bootstrap_join::JoinBrain {
+                        join_tickets,
                         db: db.clone(),
                         observed: observed_epochs.clone(),
                         client: http_helpers::loopback_http_client(Duration::from_secs(30))?,
