@@ -170,6 +170,8 @@ const DRIFT_HALT_AFTER: Duration = Duration::from_secs(120);
 /// this grants trust; the enclave enforces source posture + M-1 quorum + escrow
 /// binding on every import (this task can at worst DoS a join).
 pub struct JoinBrain {
+    /// The governance join ticket book (`--join-admin-listen`). `None`: a join at epoch > 1 waits.
+    pub join_tickets: Option<Arc<crate::join_ticket::JoinTickets>>,
     /// Retention store (source role). `None` disables serving.
     pub db: Option<Db>,
     /// Verified-peer epoch observations (X-β3.2c-7 reference + join trigger).
@@ -337,6 +339,36 @@ async fn newcomer_handle_deliver(
     }
     let authority = unpack_membership_signers(authority_signers_packed);
     let attesting = unpack_membership_signers(attesting_signers_packed);
+    // The enclave imports a set only if every member other than this node is an attested member
+    // in it (a live member-id attestation, gathered over the mesh by `member_attest`). Check first,
+    // so a join that would be refused waits for the attestations instead, with a clear reason.
+    if let Err(e) = precheck_join_members(brain, escrow_hex, &authority).await {
+        warn!("join-brain: not importing yet — {e:#}");
+        return false;
+    }
+    // At epoch > 1 the enclave seals only on a governance join ticket over its own live nonce.
+    let ticket = if authority_epoch > 1 {
+        match join_ticket_ready(
+            brain,
+            escrow_hex,
+            &authority,
+            authority_quorum,
+            authority_epoch,
+            prev_epoch_hash_hex,
+            desc,
+        )
+        .await
+        {
+            Some(t) => Some(t),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    let descriptor_sigs_hex = ticket.as_ref().map_or(desc.2, |t| t.1.as_str());
+    let join = ticket
+        .as_ref()
+        .map(|t| (brain.my_account_id_hex.as_str(), t.0.join_nonce.as_str()));
     let import = BootstrapImportInput {
         sender_pk_hex: &envelope.sender_pk,
         shard_id: brain.shard_id,
@@ -353,7 +385,8 @@ async fn newcomer_handle_deliver(
         envelope: &envelope,
         desc_op: desc.0,
         desc_member_hex: desc.1,
-        descriptor_sigs_hex: desc.2,
+        descriptor_sigs_hex,
+        join,
     };
     match bootstrap_bundle_import(&brain.client, &brain.enclave_admin_base, &import).await {
         Ok(sealed_epoch) => {
@@ -375,10 +408,172 @@ async fn newcomer_handle_deliver(
             true
         }
         Err(e) => {
+            if let Some(book) = brain.join_tickets.as_ref().filter(|_| ticket.is_some()) {
+                let msg = format!("{e:#}");
+                if msg.contains(&format!("(code {JOIN_STALE_NONCE})")) {
+                    warn!("join-brain: the enclave no longer holds the join nonce (restart or reissue) — a new ticket is needed");
+                    book.drop_request();
+                } else if msg.contains(&format!("(code {JOIN_JOINER})"))
+                    || msg.contains(&format!("(code {GOV_NOT_AUTHORIZED})"))
+                {
+                    warn!("join-brain: the enclave refused the join ticket's signatures — supply a corrected ticket: {msg}");
+                    book.drop_sigs();
+                }
+            }
             warn!("join-brain: bootstrap-bundle-import failed (transient — will retry a fresh Deliver): {e}");
             false
         }
     }
+}
+
+/// The enclave's refusals of a join ticket (SealedSignerList.h).
+const JOIN_STALE_NONCE: i64 = -478;
+const JOIN_JOINER: i64 = -479;
+const GOV_NOT_AUTHORIZED: i64 = -23;
+
+/// The ticket request this node needs for the set a Deliver carries (no nonce yet).
+pub fn join_ticket_request_for(
+    escrow_hex: &str,
+    authority: &[MembershipSignerWire],
+    authority_quorum: u32,
+    authority_epoch: u64,
+    prev_epoch_hash_hex: &str,
+    desc: (u8, &str),
+    my_account_id_hex: &str,
+) -> Option<crate::join_ticket::JoinTicketRequest> {
+    let r_of = |h: &str| -> Option<String> {
+        let b = hex::decode(h.trim_start_matches("0x")).ok()?;
+        let a = <[u8; 20]>::try_from(b.as_slice()).ok()?;
+        Some(crate::membership_projection::account_id_to_r_address(&a))
+    };
+    let mut signers = Vec::with_capacity(authority.len());
+    for s in authority {
+        signers.push(r_of(&s.account_id_hex)?);
+    }
+    Some(crate::join_ticket::JoinTicketRequest {
+        escrow: r_of(escrow_hex)?,
+        authority_epoch,
+        prev_epoch_hash: prev_epoch_hash_hex
+            .trim_start_matches("0x")
+            .to_ascii_lowercase(),
+        op: desc.0,
+        new_member_mrenclave: desc.1.trim_start_matches("0x").to_ascii_lowercase(),
+        authority_signers: signers,
+        authority_quorum,
+        joiner: r_of(my_account_id_hex)?,
+        join_nonce: String::new(),
+        ticket_digest: String::new(),
+    })
+}
+
+/// A join at epoch > 1: the outstanding ticket request and its signatures, once the operator has
+/// supplied them. Until then: issue a nonce (once per set) and record the request, then wait.
+async fn join_ticket_ready(
+    brain: &JoinBrain,
+    escrow_hex: &str,
+    authority: &[MembershipSignerWire],
+    authority_quorum: u32,
+    authority_epoch: u64,
+    prev_epoch_hash_hex: &str,
+    desc: (u8, &str, &str),
+) -> Option<(crate::join_ticket::JoinTicketRequest, String)> {
+    let Some(book) = brain.join_tickets.as_ref() else {
+        warn!(
+            epoch = authority_epoch,
+            "join-brain: joining at epoch > 1 needs a governance join ticket, and this node has no \
+             --join-admin-listen to take one — not importing"
+        );
+        return None;
+    };
+    let Some(mut want) = join_ticket_request_for(
+        escrow_hex,
+        authority,
+        authority_quorum,
+        authority_epoch,
+        prev_epoch_hash_hex,
+        (desc.0, desc.1),
+        &brain.my_account_id_hex,
+    ) else {
+        warn!("join-brain: the Deliver's set does not decode — not importing");
+        return None;
+    };
+    if book.needs_nonce(&want) {
+        let nonce =
+            match crate::join_ticket::issue_join_nonce(&brain.client, &brain.enclave_admin_base)
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("join-brain: cannot get a join nonce from the enclave: {e:#}");
+                    return None;
+                }
+            };
+        want.join_nonce = hex::encode(nonce);
+        match want.compute_digest() {
+            Ok(d) => want.ticket_digest = hex::encode(d),
+            Err(e) => {
+                warn!("join-brain: cannot form a join ticket for this set: {e:#}");
+                return None;
+            }
+        }
+        warn!(
+            epoch = authority_epoch,
+            digest = %want.ticket_digest,
+            "join-brain: a governance join ticket is needed — read it with `join-ticket-pending`, \
+             sign it with the roles (`sign-join-ticket`), return it with `join-ticket-supply`"
+        );
+        book.set_request(want);
+        return None;
+    }
+    let t = book.ticket();
+    if t.is_none() {
+        debug!("join-brain: waiting for the operator's join ticket");
+    }
+    t
+}
+
+/// The members of `authority` a newcomer must hold attestations for: every one but itself.
+pub fn join_members_to_attest(
+    authority: &[MembershipSignerWire],
+    my_account_id_hex: &str,
+) -> Vec<[u8; 20]> {
+    let ids: Vec<[u8; 20]> = authority
+        .iter()
+        .filter_map(|s| {
+            let b = hex::decode(s.account_id_hex.trim_start_matches("0x")).ok()?;
+            <[u8; 20]>::try_from(b.as_slice()).ok()
+        })
+        .collect();
+    let own = hex::decode(my_account_id_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok());
+    crate::member_attest::newcomers(&ids, &[], own.as_ref())
+}
+
+async fn precheck_join_members(
+    brain: &JoinBrain,
+    escrow_hex: &str,
+    authority: &[MembershipSignerWire],
+) -> anyhow::Result<()> {
+    let escrow: [u8; 20] = hex::decode(escrow_hex.trim_start_matches("0x"))
+        .ok()
+        .and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| anyhow::anyhow!("escrow {escrow_hex} is not a 20-byte hex AccountID"))?;
+    let members = join_members_to_attest(authority, &brain.my_account_id_hex);
+    if members.is_empty() {
+        return Ok(());
+    }
+    let enclave = crate::pool_path_a_client::PoolPathAClient::new(&format!(
+        "{}/v1",
+        brain.enclave_admin_base.trim_end_matches('/')
+    ))?;
+    crate::member_attest::precheck_newcomers(
+        &enclave,
+        &escrow,
+        &members,
+        crate::membership_projection::account_id_to_r_address,
+    )
+    .await
 }
 
 /// Publish a `Request` announcing this newcomer wants to join.
@@ -596,7 +791,90 @@ pub async fn run_join_brain(brain: JoinBrain, mut inbound_rx: mpsc::Receiver<Boo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_joiner_attests_every_member_but_itself() {
+        let w = |b: u8| MembershipSignerWire {
+            account_id_hex: hex::encode([b; 20]),
+            weight: 1,
+        };
+        let set = vec![w(1), w(2), w(3)];
+        assert_eq!(
+            super::join_members_to_attest(&set, &hex::encode([2u8; 20])),
+            vec![[1u8; 20], [3u8; 20]]
+        );
+        assert_eq!(
+            super::join_members_to_attest(&set, "not-hex"),
+            vec![[1u8; 20], [2u8; 20], [3u8; 20]],
+            "an unknown own account excludes nobody"
+        );
+        let bad = vec![MembershipSignerWire {
+            account_id_hex: "zz".into(),
+            weight: 1,
+        }];
+        assert!(super::join_members_to_attest(&bad, "").is_empty());
+    }
+
     use super::*;
+
+    /// The request a joiner records names the Deliver's set exactly (the digest the enclave
+    /// recomputes), and this node as the joiner; a set without this node is not a ticket.
+    #[test]
+    fn join_ticket_request_names_the_delivered_set_and_this_node() {
+        let w = |c: &str| MembershipSignerWire {
+            account_id_hex: c.repeat(20),
+            weight: 1,
+        };
+        let set = vec![w("0a"), w("0b"), w("0c")];
+        let mut r = join_ticket_request_for(
+            &"10".repeat(20),
+            &set,
+            2,
+            7,
+            &"20".repeat(32),
+            (3, &"00".repeat(32)),
+            &"0c".repeat(20),
+        )
+        .unwrap();
+        assert_eq!(r.authority_signers.len(), 3);
+        assert_eq!(
+            r.joiner,
+            crate::membership_projection::account_id_to_r_address(&[0x0c; 20])
+        );
+        r.join_nonce = "60".repeat(32);
+        let d = r.compute_digest().unwrap();
+        let entries: Vec<crate::membership_canonical::SignerEntry> = [0x0a, 0x0b, 0x0c]
+            .iter()
+            .map(|b| crate::membership_canonical::SignerEntry {
+                account_id: [*b; 20],
+                weight: 1,
+            })
+            .collect();
+        let want = crate::membership_canonical::compute_membership_join_ticket_digest(
+            3,
+            &[0x10; 20],
+            7,
+            &[0x20; 32],
+            &crate::membership_canonical::compute_set_hash(&entries, 2),
+            &[0; 32],
+            &[0x0c; 20],
+            &[0x60; 32],
+        );
+        assert_eq!(d, want);
+        // this node outside the delivered set: no ticket can be formed
+        let mut out = join_ticket_request_for(
+            &"10".repeat(20),
+            &set,
+            2,
+            7,
+            &"20".repeat(32),
+            (3, &"00".repeat(32)),
+            &"0d".repeat(20),
+        )
+        .unwrap();
+        out.join_nonce = "60".repeat(32);
+        assert!(out.compute_digest().is_err());
+    }
 
     #[test]
     fn max_fresh_takes_highest_verified_epoch() {

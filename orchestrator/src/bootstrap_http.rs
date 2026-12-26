@@ -83,6 +83,10 @@ pub struct BootstrapImportInput<'a> {
     pub desc_op: u8,
     pub desc_member_hex: &'a str,
     pub descriptor_sigs_hex: &'a str,
+    /// At epoch > 1, the governance join ticket: `descriptor_sigs_hex` then carries the roles'
+    /// signatures over the ticket, and these name this node's account and its enclave's join nonce
+    /// (`join_ticket`). `None` at genesis.
+    pub join: Option<(&'a str, &'a str)>,
 }
 
 // ── pure contract (testable without IO) ──────────────────────────
@@ -151,7 +155,7 @@ fn parse_export_response(body: &serde_json::Value) -> Result<BootstrapEnvelope> 
 /// Build the bootstrap-bundle-import POST body. Field names MUST match
 /// `signerlist_handler.cpp::handleBootstrapBundleImport`.
 fn build_import_request(input: &BootstrapImportInput) -> serde_json::Value {
-    serde_json::json!({
+    let mut req = serde_json::json!({
         "sender_pk": input.sender_pk_hex,
         "shard_id": input.shard_id,
         "group_id": input.group_id_hex,
@@ -171,7 +175,12 @@ fn build_import_request(input: &BootstrapImportInput) -> serde_json::Value {
         "op": input.desc_op,
         "new_member_mrenclave": input.desc_member_hex,
         "descriptor_sigs": input.descriptor_sigs_hex,
-    })
+    });
+    if let Some((account_id, nonce)) = input.join {
+        req["join_account_id"] = account_id.into();
+        req["join_nonce"] = nonce.into();
+    }
+    req
 }
 
 /// Parse the import response into the sealed epoch, or an error carrying the
@@ -319,6 +328,7 @@ mod tests {
             desc_op: 1,
             desc_member_hex: &"66".repeat(32),
             descriptor_sigs_hex: &"77".repeat(64),
+            join: None,
         };
         let v = build_import_request(&input);
         assert_eq!(v["op"], 1);
@@ -331,6 +341,16 @@ mod tests {
         assert_eq!(v["confirmed_epoch"], 5);
         assert_eq!(v["ceremony_nonce"], "11".repeat(32));
         assert_eq!(v["tag"], "44".repeat(16));
+        assert!(v.get("join_account_id").is_none() && v.get("join_nonce").is_none());
+        // with a join ticket: the enclave's field names, the ticket signatures in descriptor_sigs
+        let (aid, nonce) = ("88".repeat(20), "99".repeat(32));
+        let v = build_import_request(&BootstrapImportInput {
+            join: Some((&aid, &nonce)),
+            ..input
+        });
+        assert_eq!(v["join_account_id"], aid);
+        assert_eq!(v["join_nonce"], nonce);
+        assert_eq!(v["descriptor_sigs"], "77".repeat(64));
     }
 
     #[test]

@@ -9,6 +9,35 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The local enclave's answer to an attested-member lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberLookup {
+    /// A live record: the member's verified measurement (hex, no `0x`).
+    Attested { mrenclave: String },
+    /// No live record (never attested, or older than the record lifetime); `rc` is the
+    /// enclave's reason code.
+    NotAttested { rc: i64 },
+    /// The enclave has no member-attestation route (it predates the feature).
+    Unsupported,
+}
+
+/// Parse the body of `/v1/pool/attest/member-lookup`.
+pub fn parse_member_lookup(v: &Value) -> MemberLookup {
+    if v["attested"].as_bool() == Some(true) {
+        MemberLookup::Attested {
+            mrenclave: v["mrenclave"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches("0x")
+                .to_lowercase(),
+        }
+    } else {
+        MemberLookup::NotAttested {
+            rc: v["rc"].as_i64().unwrap_or(0),
+        }
+    }
+}
+
 /// Client for the Path A pool REST API at `/v1/pool/*`.
 pub struct PoolPathAClient {
     base_url: String,
@@ -188,6 +217,122 @@ impl PoolPathAClient {
                 .trim_start_matches("0x")
                 .to_lowercase(),
         ))
+    }
+
+    // ── Signer-set member attestation ───────────────────────────
+
+    /// `POST /v1/pool/attest/member-challenge` — the local enclave opens a single-use challenge for
+    /// `(escrow, account_id)` (20-byte hex each) and returns its 32-byte nonce (hex, no `0x`).
+    /// `Ok(None)` on 404: the enclave does not record attested members.
+    pub async fn attest_member_challenge(
+        &self,
+        escrow_hex: &str,
+        account_id_hex: &str,
+    ) -> Result<Option<String>> {
+        let body = serde_json::json!({
+            "escrow_account_id": escrow_hex,
+            "account_id": account_id_hex,
+        });
+        let url = format!("{}{}", self.base_url, "/pool/attest/member-challenge");
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        Ok(Some(
+            v["nonce"]
+                .as_str()
+                .context("pool/attest/member-challenge: missing nonce field")?
+                .trim_start_matches("0x")
+                .to_lowercase(),
+        ))
+    }
+
+    /// `POST /v1/pool/attestation-quote` with `{purpose: "member_id_nonce", shard_id, group_id,
+    /// nonce, address}` — this enclave states that it holds the key of the pool account whose pool
+    /// address is `pool_address_hex` (20-byte hex). The enclave derives the AccountID from that
+    /// account's own key and computes `report_data` itself; the host only names the account.
+    pub async fn attestation_quote_member_nonce(
+        &self,
+        shard_id: u32,
+        group_id_hex: &str,
+        nonce_hex: &str,
+        pool_address_hex: &str,
+    ) -> Result<String> {
+        let v = self
+            .post(
+                "/pool/attestation-quote",
+                serde_json::json!({
+                    "purpose": "member_id_nonce",
+                    "shard_id": shard_id,
+                    "group_id": group_id_hex,
+                    "nonce": nonce_hex,
+                    "address": pool_address_hex,
+                }),
+            )
+            .await?;
+        Ok(v["quote_hex"]
+            .as_str()
+            .context("pool/attestation-quote: missing quote_hex field")?
+            .trim_start_matches("0x")
+            .to_lowercase())
+    }
+
+    /// `POST /v1/pool/attest/verify-member-quote` — the local enclave verifies a member-id quote
+    /// against the challenge it issued and, on success, records `(escrow, account_id)` as an
+    /// attested member. Returns the verified MRENCLAVE; `Ok(None)` on a 403 refusal. `now_ts` is
+    /// only the date the DCAP collateral is checked at.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn attest_verify_member_quote(
+        &self,
+        quote_hex: &str,
+        peer_pubkey_hex: &str,
+        shard_id: u32,
+        group_id_hex: &str,
+        escrow_hex: &str,
+        account_id_hex: &str,
+        now_ts: u64,
+        challenge_nonce_hex: &str,
+    ) -> Result<Option<String>> {
+        let body = serde_json::json!({
+            "quote": quote_hex,
+            "ecdh_pubkey": peer_pubkey_hex,
+            "shard_id": shard_id,
+            "group_id": group_id_hex,
+            "escrow_account_id": escrow_hex,
+            "account_id": account_id_hex,
+            "now_ts": now_ts,
+            "challenge_nonce": challenge_nonce_hex,
+        });
+        let url = format!("{}{}", self.base_url, "/pool/attest/verify-member-quote");
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status().as_u16() == 403 {
+            return Ok(None);
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        Ok(v["verified_mrenclave"]
+            .as_str()
+            .map(|s| s.trim_start_matches("0x").to_lowercase()))
+    }
+
+    /// `POST /v1/pool/attest/member-lookup` — read-only: does the local enclave hold a live
+    /// attested-member record for `(escrow, account_id)`?
+    pub async fn attest_member_lookup(
+        &self,
+        escrow_hex: &str,
+        account_id_hex: &str,
+    ) -> Result<MemberLookup> {
+        let body = serde_json::json!({
+            "escrow_account_id": escrow_hex,
+            "account_id": account_id_hex,
+        });
+        let url = format!("{}{}", self.base_url, "/pool/attest/member-lookup");
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(MemberLookup::Unsupported);
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        Ok(parse_member_lookup(&v))
     }
 
     // ── Peer attestation ────────────────────────────────────────
@@ -510,6 +655,18 @@ mod tests {
                 post(mock_attest_mesh_challenge),
             )
             .route(
+                "/v1/pool/attest/member-challenge",
+                post(mock_attest_member_challenge),
+            )
+            .route(
+                "/v1/pool/attest/verify-member-quote",
+                post(mock_attest_verify_member_quote),
+            )
+            .route(
+                "/v1/pool/attest/member-lookup",
+                post(mock_attest_member_lookup),
+            )
+            .route(
                 "/v1/pool/frost/share-export-v2",
                 post(mock_frost_share_export_v2),
             )
@@ -549,12 +706,24 @@ mod tests {
         let purpose = body.get("purpose").and_then(|v| v.as_str());
         assert!(matches!(
             purpose,
-            Some("ecdh_identity") | Some("ecdh_identity_nonce")
+            Some("ecdh_identity") | Some("ecdh_identity_nonce") | Some("member_id_nonce")
         ));
         assert!(body.get("shard_id").and_then(|v| v.as_u64()).is_some());
         assert!(body.get("group_id").and_then(|v| v.as_str()).is_some());
         assert!(body.get("user_data").is_none());
-        let fill = if purpose == Some("ecdh_identity_nonce") {
+        let fill = if purpose == Some("member_id_nonce") {
+            assert_eq!(
+                body.get("nonce").and_then(|v| v.as_str()).map(str::len),
+                Some(64)
+            );
+            assert_eq!(
+                body.get("address").and_then(|v| v.as_str()).map(str::len),
+                Some(40),
+                "the pool address, 20-byte hex"
+            );
+            "24"
+        } else if purpose == Some("ecdh_identity_nonce") {
+            assert!(body.get("address").is_none());
             assert_eq!(
                 body.get("nonce").and_then(|v| v.as_str()).map(str::len),
                 Some(64)
@@ -575,6 +744,56 @@ mod tests {
             assert!(body.get(f).is_some(), "missing required field: {f}");
         }
         AxumJson(json!({ "status": "success", "nonce": "0x".to_string() + &"6e".repeat(32) }))
+    }
+
+    /// The enclave's member-challenge and member-lookup handlers read exactly these two fields.
+    fn assert_member_key_body(body: &Value) {
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("json object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["account_id", "escrow_account_id"], "{body}");
+    }
+
+    async fn mock_attest_member_challenge(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
+        assert_member_key_body(&body);
+        AxumJson(json!({ "status": "success", "nonce": "0x".to_string() + &"6f".repeat(32) }))
+    }
+
+    async fn mock_attest_verify_member_quote(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
+        // Wire contract of the enclave handler: every field required, by these names.
+        for f in [
+            "quote",
+            "ecdh_pubkey",
+            "shard_id",
+            "group_id",
+            "escrow_account_id",
+            "account_id",
+            "now_ts",
+            "challenge_nonce",
+        ] {
+            assert!(body.get(f).is_some(), "missing required field: {f}");
+        }
+        AxumJson(json!({
+            "status": "success",
+            "verified_mrenclave": "0x".to_string() + &"3A".repeat(32),
+        }))
+    }
+
+    async fn mock_attest_member_lookup(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
+        assert_member_key_body(&body);
+        if body["account_id"].as_str() == Some(&"01".repeat(20)) {
+            AxumJson(json!({
+                "status": "success", "attested": true,
+                "mrenclave": "3a".repeat(32), "ecdh_pubkey": "02".to_string() + &"aa".repeat(32),
+                "attested_clock": 7,
+            }))
+        } else {
+            AxumJson(json!({ "status": "success", "attested": false, "rc": -472 }))
+        }
     }
 
     async fn mock_attest_verify_peer_quote(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
@@ -700,6 +919,102 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(q, "23".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn member_attestation_calls_round_trip() {
+        let (addr, _h) = spawn_mock().await;
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        let escrow = "e0".repeat(20);
+        let n = c
+            .attest_member_challenge(&escrow, &"01".repeat(20))
+            .await
+            .unwrap();
+        assert_eq!(n.as_deref(), Some("6f".repeat(32).as_str()));
+        let q = c
+            .attestation_quote_member_nonce(0, &"a".repeat(64), &"6f".repeat(32), &"0b".repeat(20))
+            .await
+            .unwrap();
+        assert_eq!(q, "24".repeat(64));
+        let mre = c
+            .attest_verify_member_quote(
+                &q,
+                &("02".to_string() + &"aa".repeat(32)),
+                0,
+                &"a".repeat(64),
+                &escrow,
+                &"01".repeat(20),
+                5,
+                &"6f".repeat(32),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            mre.as_deref(),
+            Some("3a".repeat(32).as_str()),
+            "lowercase, no 0x"
+        );
+        assert_eq!(
+            c.attest_member_lookup(&escrow, &"01".repeat(20))
+                .await
+                .unwrap(),
+            MemberLookup::Attested {
+                mrenclave: "3a".repeat(32)
+            }
+        );
+        assert_eq!(
+            c.attest_member_lookup(&escrow, &"02".repeat(20))
+                .await
+                .unwrap(),
+            MemberLookup::NotAttested { rc: -472 }
+        );
+    }
+
+    #[tokio::test]
+    async fn member_routes_absent_on_an_older_enclave() {
+        // An enclave without the member routes answers 404: challenge -> None, lookup ->
+        // Unsupported, never an error; a 403 refusal of a quote -> None.
+        let app = Router::new()
+            .route(
+                "/v1/pool/attest/verify-member-quote",
+                post(|| async { (axum::http::StatusCode::FORBIDDEN, "refused") }),
+            )
+            .fallback(|| async { (axum::http::StatusCode::NOT_FOUND, "Not found") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _h = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        let e = "e0".repeat(20);
+        let a = "01".repeat(20);
+        assert_eq!(c.attest_member_challenge(&e, &a).await.unwrap(), None);
+        assert_eq!(
+            c.attest_member_lookup(&e, &a).await.unwrap(),
+            MemberLookup::Unsupported
+        );
+        assert_eq!(
+            c.attest_verify_member_quote("aa", "02", 0, "g", &e, &a, 1, "n")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn member_lookup_parse() {
+        assert_eq!(
+            parse_member_lookup(&json!({"attested": true, "mrenclave": "0xAB"})),
+            MemberLookup::Attested {
+                mrenclave: "ab".into()
+            }
+        );
+        assert_eq!(
+            parse_member_lookup(&json!({"attested": false, "rc": -473})),
+            MemberLookup::NotAttested { rc: -473 }
+        );
+        assert_eq!(
+            parse_member_lookup(&json!({"status": "success"})),
+            MemberLookup::NotAttested { rc: 0 }
+        );
     }
 
     #[tokio::test]

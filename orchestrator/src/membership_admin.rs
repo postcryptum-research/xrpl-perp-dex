@@ -72,6 +72,9 @@ pub struct MembershipAdminState {
     /// SignerListSet (sync-before-spend: still on-chain through the window).
     pub current_signers: Vec<(String, String)>,
     pub current_quorum: u32,
+    /// This node's own signing AccountID, if configured. Excluded from the early
+    /// attested-newcomer check (a node never attests itself).
+    pub local_account_id: Option<[u8; 20]>,
     /// β4 Thread B: drives `LibP2PGovernanceBundleCollector` (the governance +
     /// reproducible-build bundles for a trusted-MRENCLAVE allowlist op).
     pub mrenclave_governance_tx: mpsc::Sender<crate::p2p::MrenclaveGovernanceRelay>,
@@ -201,6 +204,26 @@ fn admin_http_client() -> Result<reqwest::Client> {
         .context("build membership-admin http client")
 }
 
+/// The early attested-newcomer check against this node's LOCAL enclave (loopback).
+async fn precheck_newcomers_local(
+    state: &MembershipAdminState,
+    newcomers: &[[u8; 20]],
+) -> Result<()> {
+    if newcomers.is_empty() {
+        return Ok(());
+    }
+    let enclave =
+        crate::pool_path_a_client::PoolPathAClient::new(&format!("{}/v1", state.enclave_base))?;
+    crate::member_attest::precheck_newcomers(
+        &enclave,
+        &state.escrow,
+        newcomers,
+        crate::membership_projection::account_id_to_r_address,
+    )
+    .await
+    .context("membership change: a newcomer is not attested to this node")
+}
+
 async fn drive_change(
     state: &MembershipAdminState,
     req: MembershipChangeRequest,
@@ -272,6 +295,21 @@ async fn drive_change(
     };
     let descriptor_sigs: Vec<u8> =
         hex::decode(req.descriptor_sigs_hex.trim_start_matches("0x")).unwrap_or_default();
+    // Early check: every newcomer must be an attested member in THIS node's enclave, or the
+    // enclave refuses the consent. Say so before collecting anything.
+    {
+        let current: Vec<[u8; 20]> = state
+            .current_signers
+            .iter()
+            .filter_map(|(r, _)| decode_xrpl_address(r).ok())
+            .collect();
+        let proposed: Vec<[u8; 20]> = new_signers.iter().map(|e| e.account_id).collect();
+        precheck_newcomers_local(
+            state,
+            &crate::member_attest::newcomers(&proposed, &current, state.local_account_id.as_ref()),
+        )
+        .await?;
+    }
     let change = run_membership_change(
         state.escrow,
         new_signers.clone(),
@@ -446,6 +484,16 @@ async fn drive_genesis(
     // Empty/absent → the enclave fail-closes the founding (no gov authority), never a silent accept.
     let genesis_descriptor_sigs: Vec<u8> =
         hex::decode(req.descriptor_sigs_hex.trim_start_matches("0x")).unwrap_or_default();
+    // Early check: every founding member other than this node must be an attested member in
+    // this node's enclave, or the enclave refuses to found the set.
+    {
+        let founding: Vec<[u8; 20]> = genesis_signers.iter().map(|e| e.account_id).collect();
+        precheck_newcomers_local(
+            state,
+            &crate::member_attest::newcomers(&founding, &[], state.local_account_id.as_ref()),
+        )
+        .await?;
+    }
     let outcome = run_genesis_bootstrap(
         state.escrow,
         genesis_signers,
@@ -1133,6 +1181,7 @@ mod tests {
             signing_tx: c,
             current_signers: vec![],
             current_quorum: 2,
+            local_account_id: None,
             mrenclave_governance_tx: d,
             spv_baseline_tx: e,
             spv_baseline_apply_tx: h,

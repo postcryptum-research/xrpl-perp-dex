@@ -252,6 +252,16 @@ Off-chain, the existing operators agree to add operator M+1. The new operator in
 
 After the SignerListSet lands, the cluster observes new membership. A fresh DKG follows (§6.8) over the N+1 operators with the new threshold (typically `ceil((N+1)*2/3)` or per governance).
 
+### 8.1a A node joins a set it did not see formed (governance join ticket)
+
+A node with no signer set (a new member, or a member restoring after losing its data) adopts the current set from its peers. At epoch 1 (genesis) the founding descriptor suffices. At any later epoch its enclave seals the set only under k governance roles' signatures over a **join ticket**: the set's epoch descriptor plus the node's own signing account plus a single-use nonce its enclave issued for this join. The ticket names one join of one node, so a set's older, genuine signatures cannot be replayed to it. Run the node with `--join-admin-listen <socket>`. Then:
+
+1. On the joining node: `perp-dex-orchestrator join-ticket-pending --admin <socket> > ticket.json`. This prints the request its join brain recorded: escrow, epoch, prev_epoch_hash, op, member, the set and quorum, the joiner, the nonce, and the digest.
+2. Each signing role: `scripts/gov-roles.sh sign-join-ticket --role-dir <role dir> --sig-dir ./jsigs --request ticket.json`. It shows every signed field before signing. Then run `scripts/gov-roles.sh combine --sig-dir ./jsigs`.
+3. On the joining node: `perp-dex-orchestrator join-ticket-supply --admin <socket> --authority-epoch E --join-nonce N --descriptor-sigs <descriptor_sigs_hex>`. The join brain imports on the next delivery.
+
+A restart of the joining enclave forgets the nonce. The join brain then records a new request, which needs a new ticket.
+
 ### 8.2 Remove an operator
 
 Same shape. Existing-quorum (excluding the removed operator) drafts and signs a SignerListSet with N-1 signers. Lands on-chain. Fresh DKG over N-1 operators.

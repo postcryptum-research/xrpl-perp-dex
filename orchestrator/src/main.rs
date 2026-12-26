@@ -23,6 +23,7 @@ mod enclave_store_codes; // the enclave's incremental sealed-state store codes (
 mod escrow_posture;
 mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod http_helpers;
+mod join_ticket;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_allowlist; // upgrade tooling: the E9 allowlist proposal (build the descriptor fields; propose with the offline signature)
 mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
@@ -48,6 +49,7 @@ mod log_wire; // replicated-log transport framing, fetch checks, certificate ass
 mod log_withdraw; // E5/E6: withdrawals in replicated-log mode (reserve, payout, settle pool)
 mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
 mod mark_clamp; // the enclave's bounded mark: read for the market data, warned on when it lags
+mod member_attest; // signer-set member attestation: announce / challenge / response over the mesh
 mod membership_admin;
 mod membership_apply;
 mod membership_canonical;
@@ -847,6 +849,50 @@ enum Command {
         gov_sigs_hex: String,
     },
 
+    /// One governance role's signature over a JOIN TICKET: the request a joining node's
+    /// orchestrator records (`join-ticket-pending` prints it; save it to a file). Every signed field
+    /// is printed before signing; the digest is recomputed from the fields. Combine the role
+    /// signatures with `gov-combine-sigs`, then hand them to the node with `join-ticket-supply`.
+    SignJoinTicket {
+        /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
+        #[arg(long, alias = "role-key")]
+        key_file: PathBuf,
+        /// The request JSON (the output of `join-ticket-pending`).
+        #[arg(long)]
+        request: PathBuf,
+        /// TEST-ONLY override of the governance role keys (see `sign-descriptor-digest`).
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file, the input of `gov-combine-sigs`.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
+    },
+
+    /// Print this joining node's outstanding join ticket request (JSON), or `null`.
+    JoinTicketPending {
+        /// The join admin listener: the socket path given to --join-admin-listen.
+        #[arg(long)]
+        admin: String,
+    },
+
+    /// Hand the combined governance signatures for the outstanding join ticket to this node.
+    JoinTicketSupply {
+        /// The join admin listener: the socket path given to --join-admin-listen.
+        #[arg(long)]
+        admin: String,
+        /// The request's epoch.
+        #[arg(long)]
+        authority_epoch: u64,
+        /// The request's join nonce (hex).
+        #[arg(long)]
+        join_nonce: String,
+        /// `descriptor_sigs_hex` from `gov-combine-sigs`.
+        #[arg(long)]
+        descriptor_sigs: String,
+    },
+
     SignPathaMigrateDescriptor {
         /// ONE governance role's OpenSSH private key (ed25519). A FILE, never argv.
         #[arg(long, alias = "role-key")]
@@ -1217,6 +1263,12 @@ struct RunArgs {
     /// so those requests are held unsigned until they expire.
     #[arg(long)]
     log_propose_listen: Option<String>,
+
+    /// The admin listener (a unix socket path, or a loopback port) of a node that JOINS a signer set
+    /// at epoch > 1: `join-ticket-pending` reads the governance join ticket request its join brain
+    /// recorded, `join-ticket-supply` hands back the roles' signatures. Without it such a join waits.
+    #[arg(long)]
+    join_admin_listen: Option<String>,
 
     /// Upgrade tooling: start with this node's log producer QUIESCED (it begins no batch until an
     /// operator resumes it: `POST /v1/admin/log/resume` on --log-propose-listen). Default off: a
@@ -2289,6 +2341,54 @@ async fn main() -> Result<()> {
             println!("{st}");
             return Ok(());
         }
+        Some(Command::SignJoinTicket {
+            key_file,
+            request,
+            expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
+        }) => {
+            let raw = std::fs::read_to_string(&request)
+                .with_context(|| format!("cannot read {}", request.display()))?;
+            let req: join_ticket::JoinTicketRequest =
+                serde_json::from_str(&raw).context("the request is not a join ticket request")?;
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) = sign_descriptor::sign_join_ticket(&key_pem, &req, &authority)?;
+            join_ticket::print_request(&req, &digest);
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
+            println!();
+            println!(
+                "Combine the role signatures with `gov-combine-sigs`, then on the joining node:"
+            );
+            println!(
+                "  join-ticket-supply --admin <socket> --authority-epoch {} --join-nonce {} \\",
+                req.authority_epoch, req.join_nonce
+            );
+            println!("    --descriptor-sigs <descriptor_sigs_hex>");
+            return Ok(());
+        }
+        Some(Command::JoinTicketPending { admin }) => {
+            return join_ticket::cli_pending(&admin).await;
+        }
+        Some(Command::JoinTicketSupply {
+            admin,
+            authority_epoch,
+            join_nonce,
+            descriptor_sigs,
+        }) => {
+            return join_ticket::cli_supply(
+                &admin,
+                &join_ticket::JoinTicketSupply {
+                    authority_epoch,
+                    join_nonce,
+                    descriptor_sigs,
+                },
+            )
+            .await;
+        }
         Some(Command::SignPathaMigrateDescriptor {
             key_file,
             escrow,
@@ -3038,6 +3138,66 @@ async fn main() -> Result<()> {
             ),
         ));
     }
+    // Signer-set member attestation (member_attest): this node verifies other nodes' signing
+    // accounts into its enclave, and proves its own when challenged. The holder side needs this
+    // node's signing account (signers config) and its local enclave.
+    // A node's enclave keys member records by its own shard: the shard configured for the
+    // enclave URL the attestor talks to, or 0 on a node whose shards config does not name it
+    // (a single-shard node).
+    let member_shard = |url: &str| -> u32 {
+        shard_router.shard_of_url(url).unwrap_or_else(|| {
+            if shard_router.count() > 1 {
+                warn!(url = %url, "member attest: no configured shard has this enclave URL; using shard 0");
+            }
+            0
+        })
+    };
+    let member_escrow = xrpl_signer::decode_xrpl_address(&escrow_address).ok();
+    let member_local = match signers_config.as_ref() {
+        Some(cfg) => {
+            let (url, signer) = match (&cfg.local_signer, cfg.signers.first()) {
+                (Some(l), _) => (l.enclave_url.clone(), Some(l)),
+                (None, Some(f)) => (cli.enclave_url.clone(), Some(f)),
+                (None, None) => (cli.enclave_url.clone(), None),
+            };
+            match signer.map(|s| {
+                (
+                    xrpl_signer::decode_xrpl_address(&s.xrpl_address),
+                    s.address.clone(),
+                )
+            }) {
+                Some((Ok(aid), pool_address))
+                    if http_helpers::ensure_loopback_url(&url).is_ok() =>
+                {
+                    Some((url, member_attest::LocalMember::new(&aid, &pool_address)))
+                }
+                Some(_) => {
+                    warn!("member attest: local signer unusable (r-address or non-loopback enclave); this node will not announce its account");
+                    None
+                }
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let mut member_attestor = match member_escrow {
+        Some(escrow) => {
+            let (url, local) = match member_local.clone() {
+                Some((url, local)) => (url, Some(local)),
+                None => (cli.enclave_url.clone(), None),
+            };
+            Some(member_attest::MemberAttestor::new(
+                pool_path_a_client::PoolPathAClient::new(&url)?,
+                &escrow,
+                member_shard(&url),
+                local,
+            ))
+        }
+        None => {
+            warn!("member attest: escrow address does not decode; member attestation disabled");
+            None
+        }
+    };
     let _peer_quote_verifier = tokio::spawn(async move {
         use membership_coordinator::EpochDigestSource;
         use p2p::PeerQuoteMessage as M;
@@ -3050,6 +3210,20 @@ async fn main() -> Result<()> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let now = Instant::now();
+            if matches!(
+                msg,
+                M::MemberAnnounce { .. } | M::MemberChallenge { .. } | M::MemberResponse { .. }
+            ) {
+                if let Some(att) = member_attestor.as_mut() {
+                    if let Some(out) = att.on_message(msg, now_ts, now).await {
+                        if mesh_pub_tx.send(out).await.is_err() {
+                            warn!("member attest: publish channel closed");
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             match msg {
                 M::Announce {
                     peer_pubkey,
@@ -3235,6 +3409,9 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                M::MemberAnnounce { .. } | M::MemberChallenge { .. } | M::MemberResponse { .. } => {
+                    // handled above
+                }
             }
         }
     });
@@ -3342,6 +3519,55 @@ async fn main() -> Result<()> {
             }
         });
         subsystems.running_task(&format!("announcer/shard-{shard_id}"), announcer);
+    }
+
+    // Signer-set member announcer: advertise this node's signing account every
+    // ANNOUNCE_INTERVAL and soon after a new mesh connection, so the other nodes'
+    // enclaves hold a live attestation of it (they challenge, we answer above).
+    if let (Some(escrow), Some((url, local))) = (member_escrow, member_local) {
+        let announcer = member_attest::MemberAttestor::new(
+            pool_path_a_client::PoolPathAClient::new(&url)?,
+            &escrow,
+            member_shard(&url),
+            Some(local),
+        );
+        let pub_tx = peer_quote_pub_tx.clone();
+        let peers = peer_count.clone();
+        let task = tokio::spawn(async move {
+            let mut last_at: Option<Instant> = None;
+            let mut last_peers = 0u32;
+            let mut tick = tokio::time::interval(member_attest::ANNOUNCE_POLL);
+            loop {
+                tick.tick().await;
+                let n = peers.load(std::sync::atomic::Ordering::Relaxed);
+                let now = Instant::now();
+                let due = match last_at {
+                    None => n > 0,
+                    Some(at) => {
+                        let since = now.saturating_duration_since(at);
+                        since >= member_attest::ANNOUNCE_INTERVAL
+                            || (n > last_peers && since >= member_attest::ANNOUNCE_MIN_SPACING)
+                    }
+                };
+                if !due {
+                    if n < last_peers {
+                        last_peers = n;
+                    }
+                    continue;
+                }
+                let Some(msg) = announcer.announce(member_attest::now_ts()).await else {
+                    continue;
+                };
+                if pub_tx.send(msg).await.is_err() {
+                    warn!("member announcer channel closed — exiting");
+                    break;
+                }
+                last_at = Some(now);
+                last_peers = n;
+                debug!(peers = n, "queued signer-set member announce");
+            }
+        });
+        subsystems.running_task("member-announcer", task);
     }
 
     // THE OPERATOR ROSTER AUTHORITY, built ONCE and shared by every admin listener below
@@ -3529,7 +3755,28 @@ async fn main() -> Result<()> {
                         .trim_end_matches("/v1")
                         .trim_end_matches('/')
                         .to_string();
+                    let join_tickets = match cli.join_admin_listen.clone() {
+                        Some(addr) => {
+                            let book = join_ticket::JoinTickets::new();
+                            let app = join_ticket::router(book.clone());
+                            tokio::spawn(async move {
+                                if let Err(e) = admin_listen::serve_admin(
+                                    "join-admin-listen",
+                                    &addr,
+                                    app,
+                                    "join-ticket",
+                                )
+                                .await
+                                {
+                                    error!("join ticket admin listener exited: {e}");
+                                }
+                            });
+                            Some(book)
+                        }
+                        None => None,
+                    };
                     let brain = bootstrap_join::JoinBrain {
+                        join_tickets,
                         db: db.clone(),
                         observed: observed_epochs.clone(),
                         client: http_helpers::loopback_http_client(Duration::from_secs(30))?,
@@ -3661,6 +3908,11 @@ async fn main() -> Result<()> {
                     signing_tx,
                     current_signers,
                     current_quorum: cfg.quorum as u32,
+                    local_account_id: cfg
+                        .local_signer
+                        .as_ref()
+                        .or(cfg.signers.first())
+                        .and_then(|s| xrpl_signer::decode_xrpl_address(&s.xrpl_address).ok()),
                     mrenclave_governance_tx,
                     spv_baseline_tx,
                     spv_baseline_apply_tx,

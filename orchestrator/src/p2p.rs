@@ -1034,6 +1034,48 @@ pub enum PeerQuoteMessage {
         #[serde(default)]
         authority_epoch: u64,
     },
+    /// Signer-set member attestation (see `member_attest`). A node advertises
+    /// the XRPL AccountID of its escrow signing key under `escrow`. A receiver
+    /// whose enclave records attested members answers with `MemberChallenge`.
+    MemberAnnounce {
+        /// Escrow AccountID, 20-byte hex.
+        escrow: String,
+        /// The announcing node's signing AccountID, 20-byte hex.
+        account_id: String,
+        /// The announcing node's ECDH identity pubkey (33-byte compressed).
+        peer_pubkey: String,
+        shard_id: u32,
+        group_id: String,
+        /// Sender wall clock; for log filtering only.
+        timestamp: u64,
+    },
+    /// A verifier asks the holder of `account_id` to quote over `nonce`
+    /// (issued by the verifier's enclave for exactly `(escrow, account_id)`).
+    MemberChallenge {
+        verifier_pubkey: String,
+        escrow: String,
+        account_id: String,
+        /// The challenged node's ECDH identity pubkey.
+        peer_pubkey: String,
+        shard_id: u32,
+        group_id: String,
+        /// 32-byte nonce.
+        nonce: String,
+    },
+    /// The challenged node's member-id quote: its enclave states it holds the
+    /// key of `account_id`, bound to its ECDH identity, `(shard_id, group_id)`
+    /// and `nonce`.
+    MemberResponse {
+        verifier_pubkey: String,
+        escrow: String,
+        account_id: String,
+        peer_pubkey: String,
+        shard_id: u32,
+        group_id: String,
+        nonce: String,
+        /// Raw DCAP quote bytes.
+        quote: String,
+    },
 }
 
 impl PeerQuoteMessage {
@@ -1043,6 +1085,9 @@ impl PeerQuoteMessage {
             PeerQuoteMessage::Announce { .. } => "announce",
             PeerQuoteMessage::Challenge { .. } => "challenge",
             PeerQuoteMessage::Response { .. } => "response",
+            PeerQuoteMessage::MemberAnnounce { .. } => "member_announce",
+            PeerQuoteMessage::MemberChallenge { .. } => "member_challenge",
+            PeerQuoteMessage::MemberResponse { .. } => "member_response",
         }
     }
 }

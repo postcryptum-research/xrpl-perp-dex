@@ -22,6 +22,11 @@
 #                                        run ONE role's descriptor signature; writes OUT/<role>.sig
 #   combine --sig-dir OUT [-- extra gov-combine-sigs args]
 #                                        assemble OUT/*.sig into the bundle (>= threshold distinct roles)
+#   sign-join-ticket --role-dir DIR --sig-dir OUT --request FILE [-- extra args]
+#                                        ONE role's signature over a joining node's governance join
+#                                        ticket (FILE = the JSON `join-ticket-pending` printed on that
+#                                        node): shows every signed field (escrow, epoch, set, joiner,
+#                                        the node enclave's join nonce) and writes OUT/<role>.sig
 #   sign-roster --role-dir DIR --roster FILE
 #                                        ONE role's SSHSIG over the roster; writes FILE.<role>.rolesig
 #   combine-roster --roster FILE         concatenate FILE.*.rolesig into FILE.sig (the orchestrator's
@@ -181,6 +186,29 @@ cmd_sign() {
     "$ORCH" "$@" --role-key "$dir/$ROLE_KEY" --sig-out "$out/$name.sig"
 }
 
+# A node joining a signer set at epoch > 1 seals only on k roles' signatures over its join ticket:
+# the set's epoch descriptor + the node's account + a nonce its enclave issued for this join. On
+# the joining node:   perp-dex-orchestrator join-ticket-pending --admin <join socket> > ticket.json
+# per role:           gov-roles.sh sign-join-ticket --role-dir <role dir> --sig-dir ./jsigs --request ticket.json
+# then:               gov-roles.sh combine --sig-dir ./jsigs
+# and on the node:    perp-dex-orchestrator join-ticket-supply --admin <join socket> \
+#                       --authority-epoch E --join-nonce N --descriptor-sigs <descriptor_sigs_hex>
+cmd_sign_join_ticket() {
+    local dir="" out="" req=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --role-dir) dir="$2"; shift 2 ;;
+            --sig-dir) out="$2"; shift 2 ;;
+            --request) req="$2"; shift 2 ;;
+            --) shift; break ;;
+            *) die "sign-join-ticket: unknown argument $1" ;;
+        esac
+    done
+    [ -n "$dir" ] && [ -n "$out" ] && [ -f "$req" ] \
+        || die "sign-join-ticket: need --role-dir DIR --sig-dir OUT --request FILE"
+    cmd_sign --role-dir "$dir" --sig-dir "$out" -- sign-join-ticket --request "$req" "$@"
+}
+
 cmd_combine() {
     local out=""
     while [ $# -gt 0 ]; do
@@ -251,16 +279,17 @@ cmd_combine_roster() {
     echo "(the orchestrator loads it only if >= the baked threshold of DISTINCT role keys signed)"
 }
 
-[ $# -gt 0 ] || { sed -n '2,40p' "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n '2,47p' "$0"; exit 2; }
 cmd="$1"; shift
 case "$cmd" in
     init) cmd_init "$@" ;;
     pubkeys) cmd_pubkeys "$@" ;;
     bake-snippet) cmd_bake_snippet "$@" ;;
     sign) cmd_sign "$@" ;;
+    sign-join-ticket) cmd_sign_join_ticket "$@" ;;
     combine) cmd_combine "$@" ;;
     sign-roster) cmd_sign_roster "$@" ;;
     combine-roster) cmd_combine_roster "$@" ;;
-    -h|--help|help) sed -n '2,40p' "$0" ;;
+    -h|--help|help) sed -n '2,47p' "$0" ;;
     *) die "unknown command $cmd (try --help)" ;;
 esac

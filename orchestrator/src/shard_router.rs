@@ -144,6 +144,14 @@ impl ShardRouter {
             .map(move |id| (*id, &self.shards[id]))
     }
 
+    /// The shard whose enclave is at `url` (compared without a trailing `/` or `/v1`, case
+    /// ignored), if any shard is configured there.
+    pub fn shard_of_url(&self, url: &str) -> Option<u32> {
+        self.all_shards()
+            .find(|(_, c)| same_enclave_url(c.base_url(), url))
+            .map(|(id, _)| id)
+    }
+
     /// Number of shards.
     pub fn count(&self) -> u32 {
         self.shard_count
@@ -155,6 +163,16 @@ impl ShardRouter {
             .get(&0)
             .unwrap_or_else(|| self.shards.values().next().expect("no shards configured"))
     }
+}
+
+fn same_enclave_url(a: &str, b: &str) -> bool {
+    let n = |u: &str| {
+        u.trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    n(a) == n(b)
 }
 
 /// Tell the enclave which shard it is. An enclave that does not take it runs as shard 0. For shard 0 that is
@@ -193,6 +211,22 @@ async fn apply_shard_id(client: &PerpClient, shard_id: u32, url: &str) -> Result
 mod shard_id_tests {
     use super::*;
     use axum::routing::post;
+
+    #[test]
+    fn enclave_urls_compare_without_suffix_or_case() {
+        assert!(same_enclave_url(
+            "https://127.0.0.1:9088/v1",
+            "https://127.0.0.1:9088"
+        ));
+        assert!(same_enclave_url(
+            "https://127.0.0.1:9088/v1/",
+            "HTTPS://127.0.0.1:9088/v1"
+        ));
+        assert!(!same_enclave_url(
+            "https://127.0.0.1:9088/v1",
+            "https://127.0.0.1:9089/v1"
+        ));
+    }
 
     /// A fake enclave whose /v1/perp/shard/set answers with `answer` (None = the route is absent: 404).
     async fn enclave(answer: Option<serde_json::Value>) -> String {
