@@ -27,6 +27,16 @@ const REC_EXT: &str = "rec";
 const CERT_EXT: &str = "cert";
 const TMP_EXT: &str = "tmp";
 
+/// Files other components keep in the log store directory, by name. In log mode the deposit scanner
+/// defaults its scan cursor and its unproven list into this directory (main.rs), together with the temp
+/// files it renames over them. Opening the store leaves them alone: neither refused nor removed.
+const SIDECAR_FILES: [&str; 4] = [
+    "deposit-scan.cursor",
+    "deposit-scan.tmp",
+    "deposit-unproven.jsonl",
+    "deposit-unproven.tmp",
+];
+
 /// Per-field caps. They bound what one record may allocate; the enclave validates the contents.
 pub const MAX_BATCH_LEN: usize = 64 * 1024;
 
@@ -317,6 +327,12 @@ impl LogStore {
         let mut seqs = Vec::new();
         for e in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
             let p = e?.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| SIDECAR_FILES.contains(&n))
+            {
+                continue;
+            }
             match p.extension().and_then(|x| x.to_str()) {
                 Some(TMP_EXT) => {
                     fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?
@@ -586,6 +602,26 @@ mod tests {
             side_blobs: vec![],
             sig_bundle: vec![7; 72],
         }
+    }
+
+    #[test]
+    fn the_deposit_scanner_files_beside_the_store_are_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = LogStore::open(d.path()).unwrap();
+        s.put(&rec(1)).unwrap();
+        for f in SIDECAR_FILES {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let s = LogStore::open(d.path()).unwrap();
+        assert_eq!(s.last_seq(), Some(1));
+        for f in SIDECAR_FILES {
+            assert!(d.path().join(f).exists(), "{f} is kept");
+        }
+        std::fs::write(d.path().join("stray.json"), "x").unwrap();
+        assert!(
+            LogStore::open(d.path()).is_err(),
+            "any other file is still refused"
+        );
     }
 
     #[test]
