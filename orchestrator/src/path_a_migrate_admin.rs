@@ -289,10 +289,8 @@ async fn handle_migrate_state(
                 .await
                 {
                     Ok(proof) => {
-                        let verdict = crate::node_deploy::judge_boot_proof(
-                            &proof,
-                            view_format_change,
-                        );
+                        let verdict =
+                            crate::node_deploy::judge_boot_proof(&proof, view_format_change);
                         boot_proof = Some(proof);
                         match verdict {
                             Err(why) => {
