@@ -79,6 +79,13 @@ pub struct MigrateStateRequest {
     /// `gov-combine-sigs`). The new enclave refuses to import without it.
     #[serde(default)]
     pub migration_gov_sigs_hex: Option<String>,
+    /// Log mode, dry run: NEW computes its view digest in a newer format than OLD (a field the old
+    /// view never had). The startup load checks the carried content in OLD's format and refuses
+    /// the boot on any mismatch, so NEW's reported digest may then differ from OLD's while the head
+    /// (seq, chain hash) and the allowlist head must still be equal. Off by default: a bump that
+    /// does not change the view format keeps the byte-equal digest check.
+    #[serde(default)]
+    pub view_digest_format_change: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +167,7 @@ async fn handle_migrate_state(
             .into_response()
     };
     let dry_run = req.dry_run.unwrap_or(false);
+    let view_format_change = req.view_digest_format_change.unwrap_or(false);
     let expected_log_cut = match crate::path_a_ceremony::LogCut::from_parts(
         req.expected_log_seq,
         req.expected_log_chain_hash_hex.as_deref(),
@@ -281,7 +289,8 @@ async fn handle_migrate_state(
                 .await
                 {
                     Ok(proof) => {
-                        let verdict = crate::node_deploy::judge_boot_proof(&proof);
+                        let verdict =
+                            crate::node_deploy::judge_boot_proof(&proof, view_format_change);
                         boot_proof = Some(proof);
                         match verdict {
                             Err(why) => {
