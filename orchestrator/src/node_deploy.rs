@@ -679,10 +679,15 @@ fn judge_log_carry(c: &LogCarry, view_format_change: bool) -> Result<(), String>
              {old:?}. The log head and the allowlist head must be carried unchanged."
         ));
     }
-    // The view digest. Byte-equal unless the operator declared that this bump changes the view
-    // format: then NEW reports its digest in the new format, and the content was checked in
-    // OLD's format by NEW's startup load, which refuses the boot on a mismatch (the caller has
-    // already required that NEW came back, printed no refusal and consumed the manifest).
+    // The view digest. Without the flag: byte-equal to OLD's, as served by /v1/perp/log/view.
+    // With view_format_change the content match is proven by the enclave, not by this echo:
+    // NEW's startup load recomputes the view over the restored state in the format the section
+    // was sealed in and refuses the boot (-139) unless it equals the digest sealed in OLD's
+    // authenticated export. judge_boot_proof has already REQUIRED that proof (NEW came back,
+    // printed no load refusal, consumed the manifest) before it gets here; what NEW serves
+    // afterwards is the same content in the new format. The flag is per request, for one bump
+    // that changes the view format; the ceremony also requires the NEW digests of all members
+    // to be equal.
     if new.view_digest != old.view_digest && !view_format_change {
         return Err(format!(
             "NEW's log state after the boot differs from OLD's at the cut: NEW {new:?}, OLD \
