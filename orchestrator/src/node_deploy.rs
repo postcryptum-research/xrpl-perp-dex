@@ -647,7 +647,7 @@ pub struct LogCarry {
 /// Log mode: NEW must serve exactly the cut (head seq + chain hash), and the same view digest
 /// and allowlist head as OLD. A NEW that did not adopt the migrated state has no log at all, so
 /// this cannot pass for one. Fail-closed: a side that cannot be read fails.
-fn judge_log_carry(c: &LogCarry) -> Result<(), String> {
+fn judge_log_carry(c: &LogCarry, view_format_change: bool) -> Result<(), String> {
     let Some(new) = &c.new else {
         return Err(
             "NEW serves no replicated-log state after booting on the migrated set \
@@ -669,10 +669,25 @@ fn judge_log_carry(c: &LogCarry) -> Result<(), String> {
             new.seq, new.chain_hash, c.cut_seq, c.cut_chain_hash
         ));
     }
-    if new != old {
+    if new.seq != old.seq
+        || new.chain_hash != old.chain_hash
+        || new.allowlist_epoch != old.allowlist_epoch
+        || new.allowlist_digest != old.allowlist_digest
+    {
         return Err(format!(
             "NEW's log state after the boot differs from OLD's at the cut: NEW {new:?}, OLD \
-             {old:?}. The view digest and the allowlist head must be carried unchanged."
+             {old:?}. The log head and the allowlist head must be carried unchanged."
+        ));
+    }
+    // The view digest. Byte-equal unless the operator declared that this bump changes the view
+    // format: then NEW reports its digest in the new format, and the content was checked in
+    // OLD's format by NEW's startup load, which refuses the boot on a mismatch (the caller has
+    // already required that NEW came back, printed no refusal and consumed the manifest).
+    if new.view_digest != old.view_digest && !view_format_change {
+        return Err(format!(
+            "NEW's log state after the boot differs from OLD's at the cut: NEW {new:?}, OLD \
+             {old:?}. The view digest and the allowlist head must be carried unchanged. If this \
+             bump changes the view format, request it with view_digest_format_change."
         ));
     }
     Ok(())
@@ -747,7 +762,7 @@ pub fn boot_followups(p: &BootProof) -> Vec<String> {
 
 /// The verdict, PURE and separate from the I/O above so every branch can be probed without a
 /// cluster. Ok(()) means step 5a passed; Err carries what an operator must read.
-pub fn judge_boot_proof(p: &BootProof) -> Result<(), String> {
+pub fn judge_boot_proof(p: &BootProof, view_format_change: bool) -> Result<(), String> {
     // Order matters: the "nothing to boot on" case must be caught BEFORE the came-back check,
     // or an empty NEW that starts fine would report a PASS. That is the can't-discriminate
     // shape, and it is the exact failure this whole function exists to refuse.
@@ -814,7 +829,7 @@ pub fn judge_boot_proof(p: &BootProof) -> Result<(), String> {
         );
     }
     if let Some(c) = &p.log_carry {
-        judge_log_carry(c)?;
+        judge_log_carry(c, view_format_change)?;
     }
     Ok(())
 }
@@ -1297,7 +1312,7 @@ mod tests {
 
     #[test]
     fn a_boot_on_the_migrated_set_that_verified_the_manifest_passes() {
-        assert!(judge_boot_proof(&good_proof()).is_ok());
+        assert!(judge_boot_proof(&good_proof(), false).is_ok());
     }
 
     #[test]
@@ -1312,7 +1327,7 @@ mod tests {
                 came_back: true,
                 ..good_proof()
             };
-            let e = judge_boot_proof(&p).unwrap_err();
+            let e = judge_boot_proof(&p, false).unwrap_err();
             assert!(e.contains("nothing to boot ON"), "n={n}: {e}");
         }
     }
@@ -1326,7 +1341,7 @@ mod tests {
             load_refusal: Some("FATAL: sealed perp state present but failed to load".into()),
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("FATAL"), "{e}");
         assert!(e.contains("refusal to boot by design"), "{e}");
     }
@@ -1338,7 +1353,7 @@ mod tests {
             load_refusal: None,
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("enclave.log"), "{e}");
     }
 
@@ -1350,7 +1365,7 @@ mod tests {
             sealed_files_after: 181,
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("CHANGED across the boot"), "{e}");
     }
 
@@ -1361,7 +1376,7 @@ mod tests {
             load_refusal: Some("Error: perpLoadState failed (ret=-33)".into()),
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("A live port is not a loaded state"), "{e}");
     }
 
@@ -1374,7 +1389,7 @@ mod tests {
             post_migration_marker: true, // the printed line alone does not pass it either
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(
             e.contains("did not rewrite migration_manifest.sealed"),
             "{e}"
@@ -1389,7 +1404,7 @@ mod tests {
             post_migration_marker: false,
             ..good_proof()
         };
-        assert!(judge_boot_proof(&p).is_ok());
+        assert!(judge_boot_proof(&p, false).is_ok());
     }
 
     #[test]
@@ -1401,7 +1416,7 @@ mod tests {
             }),
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("NEW serves no replicated-log state"), "{e}");
     }
 
@@ -1414,7 +1429,7 @@ mod tests {
             }),
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(
             e.contains("OLD's replicated-log state could not be read"),
             "{e}"
@@ -1441,7 +1456,7 @@ mod tests {
                 }),
                 ..good_proof()
             };
-            let e = judge_boot_proof(&p).unwrap_err();
+            let e = judge_boot_proof(&p, false).unwrap_err();
             assert!(e.contains("not on the migrated state"), "{e}");
         }
     }
@@ -1469,9 +1484,80 @@ mod tests {
                 }),
                 ..good_proof()
             };
-            let e = judge_boot_proof(&p).unwrap_err();
+            let e = judge_boot_proof(&p, false).unwrap_err();
             assert!(e.contains("differs from OLD's at the cut"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_declared_view_format_change_accepts_only_a_different_view_digest() {
+        let other_view = LogSnapshot {
+            view_digest: "00".repeat(32),
+            ..snap()
+        };
+        let p = BootProof {
+            log_carry: Some(LogCarry {
+                new: Some(other_view.clone()),
+                ..good_carry()
+            }),
+            ..good_proof()
+        };
+        let e = judge_boot_proof(&p, false).unwrap_err();
+        assert!(e.contains("view_digest_format_change"), "{e}");
+        assert!(judge_boot_proof(&p, true).is_ok());
+        // Unchanged digests still pass with the flag set.
+        assert!(judge_boot_proof(&good_proof(), true).is_ok());
+        // The flag waives nothing else: the allowlist head and the log head must still match.
+        for new in [
+            LogSnapshot {
+                allowlist_epoch: 0,
+                ..other_view.clone()
+            },
+            LogSnapshot {
+                allowlist_digest: "00".repeat(32),
+                ..other_view.clone()
+            },
+        ] {
+            let p = BootProof {
+                log_carry: Some(LogCarry {
+                    new: Some(new),
+                    ..good_carry()
+                }),
+                ..good_proof()
+            };
+            let e = judge_boot_proof(&p, true).unwrap_err();
+            assert!(e.contains("differs from OLD's at the cut"), "{e}");
+        }
+        for new in [
+            LogSnapshot {
+                seq: 48804,
+                ..other_view.clone()
+            },
+            LogSnapshot {
+                chain_hash: "00".repeat(32),
+                ..other_view.clone()
+            },
+        ] {
+            let p = BootProof {
+                log_carry: Some(LogCarry {
+                    new: Some(new),
+                    ..good_carry()
+                }),
+                ..good_proof()
+            };
+            let e = judge_boot_proof(&p, true).unwrap_err();
+            assert!(e.contains("not on the migrated state"), "{e}");
+        }
+        // And a boot that did not consume the manifest still fails, whatever the flag says.
+        let p = BootProof {
+            manifest_rewritten_on_boot: false,
+            log_carry: Some(LogCarry {
+                new: Some(other_view),
+                ..good_carry()
+            }),
+            ..good_proof()
+        };
+        assert!(judge_boot_proof(&p, true).is_err());
     }
 
     #[test]
@@ -1480,7 +1566,7 @@ mod tests {
             log_carry: None,
             ..good_proof()
         };
-        assert!(judge_boot_proof(&p).is_ok());
+        assert!(judge_boot_proof(&p, false).is_ok());
     }
 
     #[test]
@@ -1508,7 +1594,7 @@ mod tests {
             missing_from_new: vec!["0x85f9f80f55e208f372448558e02a548ea76fa80c.account".into()],
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("did not carry"), "{e}");
         assert!(
             e.contains(".account"),
@@ -1527,7 +1613,7 @@ mod tests {
                 ..good_proof()
             };
             assert!(
-                judge_boot_proof(&p).is_ok(),
+                judge_boot_proof(&p, false).is_ok(),
                 "{name} is explained and must not fail the boot"
             );
         }
@@ -1539,7 +1625,7 @@ mod tests {
             ],
             ..good_proof()
         };
-        assert!(judge_boot_proof(&p).is_ok());
+        assert!(judge_boot_proof(&p, false).is_ok());
     }
 
     #[test]
@@ -1552,7 +1638,7 @@ mod tests {
             ..good_proof()
         };
         assert!(
-            judge_boot_proof(&p).is_ok(),
+            judge_boot_proof(&p, false).is_ok(),
             "it must not fail an otherwise sound migration"
         );
         let f = boot_followups(&p);
@@ -1627,7 +1713,7 @@ mod tests {
             ],
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("s0_perp_meta.sealed"), "{e}");
         assert!(
             !e.contains("trusted_mrenclaves"),
@@ -1644,7 +1730,7 @@ mod tests {
             missing_from_new: vec!["recent_nonces.sealed".into(), "s0_perp_meta.sealed".into()],
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(e.contains("s0_perp_meta.sealed"), "{e}");
         assert!(
             !e.contains("recent_nonces"),
@@ -1664,7 +1750,7 @@ mod tests {
             extra_in_new: vec!["migration_manifest.sealed".into(), "whatever.sealed".into()],
             ..good_proof()
         };
-        assert!(judge_boot_proof(&p).is_ok());
+        assert!(judge_boot_proof(&p, false).is_ok());
     }
 
     #[test]
@@ -1681,7 +1767,7 @@ mod tests {
             load_refusal: Some("FATAL: something".into()),
             ..good_proof()
         };
-        let e = judge_boot_proof(&p).unwrap_err();
+        let e = judge_boot_proof(&p, false).unwrap_err();
         assert!(
             e.contains("nothing to boot ON"),
             "emptiness must win the race: {e}"
@@ -1870,10 +1956,10 @@ mod tests {
         // Through the verdict: missing only the marker passes...
         let mut p = good_proof();
         p.missing_from_new = vec!["s0_perp_baseline.sealed".into()];
-        assert!(judge_boot_proof(&p).is_ok());
+        assert!(judge_boot_proof(&p, false).is_ok());
         // ...and a look-alike still fails.
         p.missing_from_new = vec!["s0_perp_baseline.sealed.bak".into()];
-        assert!(judge_boot_proof(&p).is_err());
+        assert!(judge_boot_proof(&p, false).is_err());
     }
 
     #[test]
@@ -1938,7 +2024,7 @@ mod tests {
         let mut p = good_proof();
         p.missing_from_new = missing;
         p.extra_in_new = extra;
-        assert_eq!(judge_boot_proof(&p), Ok(()));
+        assert_eq!(judge_boot_proof(&p, false), Ok(()));
     }
 
     #[test]
@@ -1966,7 +2052,7 @@ mod tests {
         assert_eq!(missing, names(&["s0_perp_users_1.sealed"]));
         let mut p = good_proof();
         p.missing_from_new = missing;
-        assert!(judge_boot_proof(&p).is_err());
+        assert!(judge_boot_proof(&p, false).is_err());
         // and a NEW without its manifest lacks meta and log
         let mut new = upgraded_new();
         new.retain(|n| n != "s0_perp_manifest.sealed");
